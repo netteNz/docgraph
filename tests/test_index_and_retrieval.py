@@ -4,8 +4,11 @@ from pathlib import Path
 import pytest
 
 from docgraph.context import (
+    CODE_TIER_CHUNK_STEP,
+    MAX_CODE_NEIGHBORS_PER_SEED,
     OVERSIZED_WHOLE_FILE_BUDGET_FRACTION,
     IndexStaleError,
+    _code_tier_rank,
     retrieve,
 )
 from docgraph.index import build
@@ -180,8 +183,16 @@ def test_small_preamble_of_a_sliceable_file_is_not_deferred(tmp_path):
     assert preamble < 4000 * OVERSIZED_WHOLE_FILE_BUDGET_FRACTION
 
 
-def test_code_target_expansion_is_breadth_first_not_target_major(tmp_path):
-    """The rl-stocks `legacy-10` failure, reproduced in miniature.
+def test_relevance_not_target_order_decides_which_code_target_wins_a_tight_budget(tmp_path):
+    """The rl-stocks `legacy-10` failure, reproduced in miniature (merged design).
+
+    NOTE: this used to assert breadth-first k-major expansion with a task that
+    shares no vocabulary with the code. `main`'s relevance-ranked, target-major
+    tier replaced that ordering (code_fts bm25 picks the target and the chunk
+    order inside it), so the scenario is now decided by relevance: the task
+    names "rollback" and the answer file must win over the alphabetically
+    earlier helper file.
+
 
     One doc references two code files: an alphabetically-earlier one with
     several chunks (a multi-def file), and an alphabetically-later one that
@@ -223,7 +234,7 @@ def test_code_target_expansion_is_breadth_first_not_target_major(tmp_path):
     # answer (breadth-first). Tier ordering alone decides which one wins.
     budget = doc_tokens + preamble_tokens + max(helper_one_tokens, answer_tokens)
 
-    result = retrieve(tmp_path, db_path, "deployment", max_tokens=budget)
+    result = retrieve(tmp_path, db_path, "deployment rollback", max_tokens=budget)
     selected = [(c["path"], c["heading"]) for c in result["chunks"]]
     cut = {(c["path"], c["heading"]) for c in result["budget_cut"]}
 
@@ -267,13 +278,15 @@ def test_heading_matching_chunk_outranks_earlier_seed_band_filler(tmp_path):
     assert rel == {("src/zzz_ops.py", "rollback_guide_builder")}
 
 
-def test_heading_relevance_flag_off_restores_breadth_first_order(tmp_path, monkeypatch):
+def test_heading_relevance_flag_off_leaves_mains_relevance_ordering_in_charge(tmp_path, monkeypatch):
     import docgraph.context as context_module
     db_path, budget = _relevance_fixture(tmp_path)
     monkeypatch.setattr(context_module, "CODE_HEADING_RELEVANCE", False)
     result = retrieve(tmp_path, db_path, "deployment rollback guide", max_tokens=budget)
     selected = {(c["path"], c["heading"]) for c in result["chunks"]}
-    assert ("src/aaa_utils.py", "helper_one") in selected
+    # code_fts bm25 alone already ranks the matching chunk first here: the
+    # heading shift is redundant on this fixture, which is the honest finding.
+    assert ("src/zzz_ops.py", "rollback_guide_builder") in selected
     assert not any(c["relevant"] for c in result["chunks"])
 
 
@@ -302,3 +315,38 @@ def test_generic_function_words_never_make_a_heading_relevant():
     assert not _heading_relevant("_write_summary", _task_stems("write tests for ExitManager"))
     assert not _heading_relevant("compute_metrics", _task_stems("what does X compute for features"))
     assert _heading_relevant("find_confirmed_edge", _task_stems("Confirmed critical issues"))
+
+
+def test_code_tier_rank_nests_at_the_chunk_cap():
+    # The k term must stay strictly below the j step of 1/100, or chunk k
+    # of one target ties chunk 0 of the next and the tiers interleave.
+    # Reads CODE_TIER_CHUNK_STEP and MAX_CODE_NEIGHBORS_PER_SEED rather
+    # than restating the formula, so this goes red if either constant
+    # moves past what the current denominator can support.
+    last_k = CODE_TIER_CHUNK_STEP // 100 - 1
+    assert _code_tier_rank(20, 0, 0, last_k) < _code_tier_rank(20, 0, 1, 0)
+    assert _code_tier_rank(20, 0, MAX_CODE_NEIGHBORS_PER_SEED - 1, last_k) < _code_tier_rank(20, 1, 0, 0)
+
+
+def test_target_named_in_the_task_survives_the_per_seed_cap(tmp_path, monkeypatch):
+    """rl-stocks legacy-1 on the merged ranking: the doc references more code
+    files than MAX_CODE_NEIGHBORS_PER_SEED, bm25 gives them equal footing, and
+    the cap used to keep the first five. A filename stem match must lead.
+    The named file sorts LAST alphabetically so the flag-off run provably
+    drops it (otherwise the test would pass without the feature)."""
+    import docgraph.context as context_module
+    names = ["alpha_tool", "beta_tool", "gamma_tool", "delta_tool", "epsilon_tool", "zeta_exit_manager"]
+    for n in names:
+        _write(tmp_path / "src" / f"{n}.py", f"def run_{n}():\n    return 'write tests for things'\n")
+    _write(tmp_path / "TODO.md", "# Exit plan\n\nWrite tests. See " + " ".join(f"`src/{n}.py`" for n in names) + ".\n")
+    db_path = _build(tmp_path)
+
+    def code_paths():
+        r = retrieve(tmp_path, db_path, "write tests for ExitManager", max_tokens=8000)
+        return {c["path"] for c in r["chunks"] + r["budget_cut"] if c["provenance"] == "code_ref"}
+
+    assert "src/zeta_exit_manager.py" in code_paths()
+    monkeypatch.setattr(context_module, "CODE_HEADING_RELEVANCE", False)
+    off = code_paths()
+    assert len(off) == context_module.MAX_CODE_NEIGHBORS_PER_SEED
+    assert "src/zeta_exit_manager.py" not in off

@@ -32,12 +32,31 @@ used. Outcome per tier:
    calls, **candidate for removal**.
 3. symbol-neighbor expansion — 0% of packs (never reached), **candidate for removal**.
 4. useful chunks displaced into `budget_cut` — confirmed twice (not once):
-   `src/exit_manager.py` lost its slot to an unrelated whole-file chunk;
-   separately, `generate_rollback_guide` lost its slot in one call to a
-   same-file `utc_now()` helper, then *was* selected for a near-identical
-   rephrased task in the next call — proving the miss is an ordering
-   artifact, not a retrieval gap. Full `budget_cut` review (787 candidates)
-   is not done; only 15 were reviewed.
+   `src/exit_manager.py` lost its slot to an unrelated whole-file chunk via
+   alphabetical `ORDER BY target`; separately, `generate_rollback_guide`
+   lost its slot in one call to a same-file, alphabetically/document-order-earlier
+   `utc_now()` helper, then *was* selected for a near-identical rephrased
+   task in the next call — proving the miss is an ordering artifact, not a
+   retrieval gap. Both are now fixed cases: `exit_manager.py`'s alphabetical
+   `ORDER BY target` and `generate_rollback_guide`'s document-order tiebreak
+   are exactly what relevance ranking (above) replaces — see
+   `cross_file_target_ordering_exit_manager` and `in_file_ordering_rollback`
+   in `tests/fixtures/retrieval_fixtures.json`. Full `budget_cut` review
+   (787 candidates) is not done; only 15 were reviewed.
+
+**Update, 2026-09-20:** in-tier chunk ordering is fixed — see
+[RETRIEVAL_RANKING_PLAN.md](RETRIEVAL_RANKING_PLAN.md). `code_ref` chunks
+are now ranked by `code_fts` relevance instead of document/alphabetical
+order, with a reserved budget share so a seed-heavy pack can't starve the
+tier to zero before it's reached; `link` chunks and targets are ranked by
+`docs_fts` relevance the same way. The "candidate for removal" call on the
+symbol tier above turned out to rest on a false premise (filename and
+symbol targets are mutually exclusive per file, `index.py:346` — they were
+never actually competing for the same slot; symbol targets are simply
+rare, ~6% of `code_ref` edges across the checked-in indexes), so it was
+**not** removed. Re-measuring the symbol tier and re-running this 20-task
+set against the fixed ordering are both still outstanding — see
+RETRIEVAL_RANKING_PLAN.md's Follow-ups.
 
    Correction (2026-08-28/09-03): the `exit_manager.py` miss was originally
    attributed to alphabetical `ORDER BY target` alone. The real mechanism,
@@ -50,6 +69,13 @@ used. Outcome per tier:
    slot catastrophic for the other target.
 
 ## Ranking fix shipped (2026-09-03)
+
+> **Reconciled on merge with `origin/main` (2026-11-23):** the breadth-first `k`-major
+> expansion described below was **superseded** by `main`'s relevance-ranked, target-major
+> code tier (`code_fts` bm25 inside a file, budget reserve). The oversized-whole-file
+> penalty was kept, added on top of `main`'s rank. The 09-03 gate numbers below were measured
+> on the pre-merge ordering; see the merge section at the end for the combined rerun.
+
 
 Two changes landed in `src/docgraph/context.py`, replacing the "Not yet
 done" item above:
@@ -498,3 +524,59 @@ usefulness bar held) on a sample of 8 used chunks with assistant labels. It does
 not remove the filler or fix room starvation. Still owed: user review of the
 v4 annotations, and a real task set on a Python corpus other than rl-stocks.
 The flag (`CODE_HEADING_RELEVANCE`) can be switched off without reindexing.
+
+## Merge with origin/main's relevance ranking (2026-11-23)
+
+`origin/main` had meanwhile replaced the code tier's ordering
+([RETRIEVAL_RANKING_PLAN.md](RETRIEVAL_RANKING_PLAN.md)): `code_fts` bm25 picks
+and orders targets and chunks (target-major), a 30% budget reserve keeps the
+code tier from being starved, and the `link` tier is relevance-ranked too. This
+branch carried an older answer to the same problems (breadth-first `k`-major
+expansion + oversized-blob penalty) plus heading-relevance ordering.
+
+**Resolution.**
+- Base = `main`'s rank (`_code_tier_rank`), reserve, `code_fts` and link ranking.
+- **Dropped** breadth-first `k`-major ordering (superseded: bm25 orders chunks
+  inside a file). Two tests that asserted it were rewritten for relevance.
+- **Kept** the oversized-whole-file penalty, added on top of `main`'s rank
+  (` + 0.5` for an unsliceable blob), and `code_tier_room` alongside
+  `code_reserve`.
+- **Kept** heading relevance (`CODE_HEADING_RELEVANCE`, default on), and
+  extended it to the target sort key: a target whose file or symbol name shares
+  task word-stems now sorts first, *before* `MAX_CODE_NEIGHBORS_PER_SEED`
+  truncates.
+
+**Why the target-key change was needed (found by running the gate on the merge,
+not by reading the diff).** On the merged ranking legacy-1 ("write tests for
+ExitManager") lost `src/exit_manager.py` entirely: the seed has 6 code targets,
+bm25 over the OR query (polluted by "for", "write") scored `exit_manager.py`
+sixth, and the per-seed cap of 5 dropped it before any ordering ran. With the
+name-aware key it is candidate and selected again (test:
+`test_target_named_in_the_task_survives_the_per_seed_cap`, verified to fail with
+the flag off).
+
+**Gate on the combination** (fresh `db/rl-stocks-v7.db`, same 20 tasks, scored
+against the existing v3/v4 judgments; 69-82 selected chunks per run have **no**
+judgment, so these are lower bounds on judged usefulness):
+
+| Configuration | Used packs | Packs |
+|---|---:|---|
+| v3 (pre-merge base) | 5/20 | 1, 15, 16, 18, 19 |
+| v4 (heading, old ranking) | 5/20 | 1, 11, 15, 16, 18 |
+| merged, heading flag off | 6/20 | 7, 10, 11, 15, 16, 18 |
+| merged, heading flag on | **7/20** | 1, 7, 11, 15, 16, 18, 19 |
+
+- `main`'s reserve does what it says: calls with < 2000 tokens of code room
+  fall from 12/20 to **0/20**; legacy-7's `TradingEnv > __init__` (the
+  `observation_space` answer) is now selected, which no earlier configuration
+  achieved.
+- Flag off loses legacy-1 (the cap drop above) and legacy-19; flag on regains
+  both but loses legacy-10's `generate_rollback_guide`. Net +1 pack — small, on
+  assistant-made labels, with ordering rules tuned on this same task set. Treat
+  as "fixes a concrete interaction regression", not as proof the ordering helps.
+- Weak-pack flags unchanged (legacy-3 only). `main`'s 5 retrieval fixtures
+  pass; the "exit signal todo plan" code fixture that failed before the merge
+  now passes (the reserve selects the blob). pytest: 71 passed, 7 skipped.
+- Logs (git-ignored): `rl-stocks_query_log_v5.jsonl` (flag off) and `_v5h.jsonl`
+  (flag on). No v5 annotations were written.
+

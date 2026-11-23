@@ -20,6 +20,7 @@ that only shares generic words like "reset"/"boundary" with the task):
 """
 import hashlib
 import json
+import posixpath
 import os
 import re
 import sqlite3
@@ -40,6 +41,25 @@ class IndexStaleError(RuntimeError):
 def _source_hash(raw: str) -> str:
     """Match index.py's persisted, truncated source hash exactly."""
     return hashlib.sha256(raw.encode()).hexdigest()[:12]
+
+
+def _require_schema(conn: sqlite3.Connection) -> None:
+    """Raise (not silently degrade) when an old index predates code_fts.
+
+    Retrieval on a `db/*.db` built before this table would otherwise hit
+    `sqlite3.OperationalError: no such table` partway through retrieve(), or
+    worse, only on the code_ref path — after _require_fresh_sources already
+    passed. Same rebuild-only contract as docs/INDEXING.md; every existing
+    caller already handles IndexStaleError.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='code_fts'"
+    ).fetchone()
+    if row is None:
+        raise IndexStaleError(
+            "index predates the code_fts relevance table; rebuild it with "
+            "`python -m docgraph.index <repo_root> <db_path>`"
+        )
 
 
 def _require_fresh_sources(conn: sqlite3.Connection, repo_root: Path) -> None:
@@ -115,14 +135,60 @@ _NEIGHBOR_SQL = (
 # No FTS gate — unconditional inclusion is the entire point of a link edge
 # (V1's neighbor rule requires the SAME query bar every seed clears; a link
 # recovers exactly the case where a relevant target shares no vocabulary
-# with the task, so gating it on that vocabulary would defeat it). Takes
-# the target doc's first chunk (document order) as a deterministic proxy
-# for "where a reader following the link would land" — a known limitation
-# for long multi-chunk targets, since there's no query to disambiguate
-# which section is relevant when inclusion doesn't depend on one.
+# with the task, so gating it on that vocabulary would defeat it). The
+# LEFT JOIN orders, it never filters: a `WHERE ... MATCH` would drop
+# non-matching targets and turn this tier back into the gated one it
+# exists not to be.
+#
+# Supersedes the original rationale, which took the target's first chunk
+# in document order as a proxy for "where a reader following the link
+# would land." That was reasonable while inclusion carried no query — but
+# the proxy was wrong about its own premise. A reader following a link
+# does not read the target from the top; they scan for the part that
+# answers the question they followed it with. The task string IS that
+# question, and docs_fts has always had a row for every chunk of every
+# link target (_insert, index.py:146-176; rowid == chunks.id), so the
+# signal was available the whole time and simply was not consulted. bm25
+# is negative (lower = better); non-matches sort last via
+# (m.score IS NULL) and c.id breaks the tie, so a target matching nothing
+# still returns bit-for-bit the row the old `ORDER BY c.id LIMIT 1`
+# returned.
+#
+# Query mode is OR, unconditionally, and for a different reason than the
+# code tier's OR. AND does match prose, so "AND matches ~no code chunks"
+# does not transfer. The reason is this tier's premise: a link edge earns
+# its place on targets LEXICALLY DISJOINT from the task
+# (link_fixtures.json's organic cases sit at jaccard 0.10-0.33). AND
+# demands every task word in one chunk, so on exactly those targets every
+# score is NULL, ordering collapses to c.id, and the fix no-ops on the
+# cases that motivated it. OR costs nothing here because this is not an
+# admission decision -- the target is already in the pack and the only
+# question is which of its sections wins the one slot, so a generic
+# shared word scores about equally across siblings and IDF does the
+# discriminating. Mode tracks the seeds only in the neighbor tier
+# (see neighbor_query above), where it gates.
 _LINK_SQL = (
-    "SELECT c.id, c.path, c.indexed_title, c.token_est, c.heading, NULL AS score "
-    "FROM chunks c WHERE c.path = ? ORDER BY c.id LIMIT 1"
+    "SELECT c.id, c.path, c.indexed_title, c.token_est, c.heading, m.score AS score "
+    "FROM chunks c "
+    "LEFT JOIN (SELECT rowid AS rid, bm25(docs_fts) AS score "
+    "           FROM docs_fts WHERE docs_fts MATCH ?) m ON m.rid = c.id "
+    "WHERE c.path = ? "
+    "ORDER BY (m.score IS NULL), m.score, c.id LIMIT 1"
+)
+# Per-path best score, mirroring _CODE_PATH_SCORE_SQL -- sorts link targets
+# by relevance before MAX_LINK_NEIGHBORS_PER_SEED truncates, so the cap
+# cuts by relevance instead of by filename. LIMIT -1 is the same
+# anti-flattening guard _CODE_PATH_SCORE_SQL needs: without it, SQLite's
+# query planner flattens this subquery into the outer GROUP BY and bm25()
+# loses the query context it needs, raising "unable to use function bm25
+# in the requested context". Unlike the code tier's version, this table
+# has no #symbol suffix to strip -- link targets are always plain doc
+# paths -- so no split_code_key equivalent is needed on the result.
+_LINK_PATH_SCORE_SQL = (
+    "SELECT c.path AS path, MIN(m.score) AS score FROM chunks c "
+    "JOIN (SELECT rowid AS rid, bm25(docs_fts) AS score "
+    "      FROM docs_fts WHERE docs_fts MATCH ? LIMIT -1) m ON m.rid = c.id "
+    "GROUP BY c.path"
 )
 MAX_LINK_NEIGHBORS_PER_SEED = 5
 # Retrieve-time cap, independent of index.py's MAX_LINK_FANOUT: that one
@@ -142,11 +208,69 @@ _CODE_CHUNK_SQL = (
     "FROM chunks c WHERE c.path = ? AND c.heading IS ? ORDER BY c.id LIMIT 1"
 )
 _CODE_FILE_CHUNKS_SQL = (
-    "SELECT c.id, c.path, c.indexed_title, c.token_est, c.heading, NULL AS score "
-    "FROM chunks c WHERE c.path = ? ORDER BY c.id"
+    "SELECT c.id, c.path, c.indexed_title, c.token_est, c.heading, m.score AS score "
+    "FROM chunks c "
+    "LEFT JOIN (SELECT rowid AS rid, bm25(code_fts) AS score "
+    "           FROM code_fts WHERE code_fts MATCH ?) m ON m.rid = c.id "
+    "WHERE c.path = ? "
+    "ORDER BY (m.score IS NULL), m.score, c.id"
+)
+# LEFT JOIN, never a filter: the code_ref tier is deliberately unconditional
+# (a task sharing zero vocabulary with the code still gets the file back —
+# see test_filename_only_code_refs_are_labeled_for_validation). A `WHERE ...
+# MATCH` JOIN would silently drop every non-matching chunk instead of just
+# reordering them; bm25 is negative (lower = better) so non-matches sort
+# last via `(m.score IS NULL)`, and c.id keeps document order as the
+# same-score tiebreak, identical to today when nothing matches at all.
+_CODE_PATH_SCORE_SQL = (
+    "SELECT c.path AS path, MIN(m.score) AS score FROM chunks c "
+    "JOIN (SELECT rowid AS rid, bm25(code_fts) AS score "
+    "      FROM code_fts WHERE code_fts MATCH ? LIMIT -1) m ON m.rid = c.id "
+    # LIMIT -1 (a no-op on row count) stops SQLite's query planner from
+    # flattening this subquery into the outer GROUP BY -- flattened, bm25()
+    # loses the query context it needs and raises "unable to use function
+    # bm25 in the requested context". The plain per-row JOIN in
+    # _CODE_FILE_CHUNKS_SQL doesn't hit this; only the GROUP BY here does.
+    "GROUP BY c.path"
 )
 _SYMBOL_NEIGHBORS_SQL = "SELECT target FROM edges WHERE source = ? AND kind = 'symbol'"
 MAX_CODE_NEIGHBORS_PER_SEED = 5
+CODE_TIER_CHUNK_STEP = 1_000_000
+# The in-file chunk position `k` divides by this; the target position `j`
+# divides by 100 and the seed position `i` steps by 1, so the three terms
+# only nest correctly while k < CODE_TIER_CHUNK_STEP / 100 -- past that,
+# chunk k of target j ties chunk 0 of target j+1 and the two files'
+# chunks interleave. Not a float-precision question: ulp() at these
+# magnitudes (~3.6e-15 near rank values of 20-40) leaves eight orders of
+# magnitude of slack even at a 1e-9 step. It is arithmetic, and the
+# constraint is k's step against j's step of 1/100.
+#
+# j is safe by construction (MAX_CODE_NEIGHBORS_PER_SEED = 5, so j <= 4).
+# k is NOT: the `filename` and `symbol_fallback` paths emit every chunk of
+# the file (_CODE_FILE_CHUNKS_SQL has no LIMIT, code_chunks.build_chunks
+# has no cap), so k is bounded only by the number of top-level defs in one
+# source file. At the previous denominator of 10_000 the threshold was 101
+# chunks, which code_fts ranking made reachable rather than theoretical: a
+# high-k on-topic chunk is now the expected outcome of a large file, not a
+# rarity. 1_000_000 moves the threshold to 10_001 chunks in one file.
+#
+# This raises the threshold; it does not remove it. The collision-free
+# formulation is a (base+i, j, k) tuple sort key, deferred because `rank`
+# is a float in the JSONL query-log schema (_log_query) and rides the
+# /context HTTP payload (serve.py, transitively -- the whole retrieve()
+# dict is serialized, so there's no declaration site to grep). Failure
+# mode is ties, not exceptions -- sorted() is stable, so the pack degrades
+# gracefully and what actually breaks is the claim that `rank` encodes
+# tier position.
+
+
+def _code_tier_rank(base: int, i: int, j: int, k: int) -> float:
+    return base + i + j / 100.0 + k / CODE_TIER_CHUNK_STEP
+CODE_TIER_BUDGET_SHARE = 0.3
+# Retrieve-time, tunable without reindexing. The fraction of max_tokens the
+# doc tiers may not spend, so the code tier is never starved to nothing by
+# seeds that outrank it. Capped at actual code demand at fill time, so it
+# costs a doc-only query nothing.
 MAX_SYMBOL_FANOUT = 5
 # Retrieve-time, tunable without reindexing (like MAX_CODE_NEIGHBORS_PER_SEED).
 # Skip-not-truncate: if a symbol-resolved chunk's one-hop expansion (preamble
@@ -254,6 +378,7 @@ def retrieve(
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
+        _require_schema(conn)
         _require_fresh_sources(conn, repo_root)
     except Exception:
         conn.close()
@@ -304,17 +429,30 @@ def retrieve(
 
     # Link neighbors are unconditional (no FTS gate) — ranked strictly below
     # every seed and every co-location neighbor (seed_limit + i + j/100),
-    # ordered within that tier by the originating seed's rank.
+    # ordered within that tier by the originating seed's rank. _LINK_SQL's
+    # own comment above explains why its query mode is OR, unconditionally.
+    link_query = _fts_query(words, "OR")
+    link_path_scores: dict[str, float | None] = {
+        r["path"]: r["score"] for r in conn.execute(_LINK_PATH_SCORE_SQL, (link_query,))
+    }
     for i, row in enumerate(seeds):
         link_targets = conn.execute(
-            "SELECT target FROM edges WHERE source = ? AND kind = 'link' "
-            "ORDER BY target LIMIT ?",
-            (row["path"], MAX_LINK_NEIGHBORS_PER_SEED),
+            "SELECT target FROM edges WHERE source = ? AND kind = 'link'",
+            (row["path"],),
         ).fetchall()
+        # Order by relevance (MIN bm25 per target path), not alphabetically,
+        # before the neighbor cap truncates it -- mirrors the code tier's
+        # _target_sort_key. Unmatched targets keep alphabetical order and
+        # stay last, identical to today when nothing matches.
+        def _link_target_sort_key(lt):
+            score = link_path_scores.get(lt["target"])
+            return (score is None, score if score is not None else 0.0, lt["target"])
+
+        link_targets = sorted(link_targets, key=_link_target_sort_key)[:MAX_LINK_NEIGHBORS_PER_SEED]
         for j, lt in enumerate(link_targets):
             if lt["target"] in seed_paths:
                 continue
-            lc = conn.execute(_LINK_SQL, (lt["target"],)).fetchone()
+            lc = conn.execute(_LINK_SQL, (link_query, lt["target"])).fetchone()
             if lc and lc["id"] not in ranked:
                 ranked[lc["id"]] = seed_limit + i + j / 100.0
                 meta[lc["id"]] = lc
@@ -324,20 +462,45 @@ def retrieve(
     # Code neighbors are unconditional too, ranked strictly below the entire
     # link tier (which occupies [seed_limit, seed_limit*2)) regardless of
     # seed_limit's value.
+    #
+    # Query mode here is OR, unconditionally -- independent of query_used.
+    # AND over a full task string matches essentially zero code chunks (a
+    # 6-word task rarely appears verbatim in code), so every code_fts score
+    # would come back NULL and ordering would silently fall back to document
+    # order -- the exact defect this table exists to fix, restored
+    # invisibly. bm25's own IDF weighting already does the discrimination
+    # AND was standing in for. This is safe to diverge from the seeds
+    # because these bm25 values are never compared across tiers -- code
+    # chunks are placed by the positional _code_tier_rank(CODE_TIER_BASE, i, j, k)
+    # formula below, and bm25 only decides j and k within it.
+    code_query = _fts_query(words, "OR")
     CODE_TIER_BASE = seed_limit * 2
     task_stems = _task_stems(task) if CODE_HEADING_RELEVANCE else set()
+    path_scores: dict[str, float | None] = {
+        r["path"]: r["score"] for r in conn.execute(_CODE_PATH_SCORE_SQL, (code_query,))
+    }
     for i, row in enumerate(seeds):
         code_targets = conn.execute(
-            # NOTE: promoting symbol-resolved targets ("path#heading") ahead
-            # of filename fallbacks was tried and reverted — it shifts every
-            # later target down one slot, and on rl-stocks that pushed
-            # `src/exit_manager.py` past MAX_CODE_NEIGHBORS_PER_SEED so it
-            # stopped being a candidate at all. Any retry needs to widen the
-            # LIMIT in the same change, not just reorder within it.
-            "SELECT target FROM edges WHERE source = ? AND kind = 'code_ref' "
-            "ORDER BY target LIMIT ?",
-            (row["path"], MAX_CODE_NEIGHBORS_PER_SEED),
+            "SELECT target FROM edges WHERE source = ? AND kind = 'code_ref'",
+            (row["path"],),
         ).fetchall()
+        # Order by relevance (MIN bm25 per target file), not alphabetically,
+        # before the neighbor cap truncates it -- the cap now cuts by
+        # relevance instead of by filename. Unmatched files keep alphabetical
+        # order and stay last, identical to today when nothing matches.
+        def _target_sort_key(ct):
+            t_path, t_heading = split_code_key(ct["target"])
+            score = path_scores.get(t_path)
+            # Task stems matched by the file's own name or the symbol name lead,
+            # BEFORE bm25 and BEFORE the per-seed cap truncates. bm25 over the OR
+            # query is polluted by stopword-like terms ("for", "write"): on
+            # rl-stocks "write tests for ExitManager" scored exit_manager.py
+            # sixth of six targets and the cap of 5 dropped it entirely.
+            name_stems = _identifier_stems(posixpath.splitext(posixpath.basename(t_path))[0]) | _identifier_stems(t_heading)
+            n_name = len((name_stems - CODE_HEADING_NOISE) & task_stems)
+            return (-n_name, score is None, score if score is not None else 0.0, ct["target"])
+
+        code_targets = sorted(code_targets, key=_target_sort_key)[:MAX_CODE_NEIGHBORS_PER_SEED]
         for j, ct in enumerate(code_targets):
             code_path, heading = split_code_key(ct["target"])
             if code_path in seed_paths:
@@ -368,55 +531,35 @@ def retrieve(
                 if len(group) > MAX_SYMBOL_FANOUT:
                     group = [
                         (chunk, "symbol_fallback")
-                        for chunk in conn.execute(_CODE_FILE_CHUNKS_SQL, (code_path,)).fetchall()
+                        for chunk in conn.execute(_CODE_FILE_CHUNKS_SQL, (code_query, code_path)).fetchall()
                     ]
             else:
-                # Filename-only: preamble + every chunk in the file, in
-                # document order, budget-trimmed downstream same as V3's
-                # whole-file inclusion — just now cut at def boundaries
-                # instead of mid-function.
+                # Filename-only: preamble + every chunk in the file, ordered
+                # by code_fts relevance (bm25, non-matches last, c.id as
+                # tiebreak) instead of raw document order, budget-trimmed
+                # downstream same as V3's whole-file inclusion.
                 group = [
                     (chunk, "filename")
-                    for chunk in conn.execute(_CODE_FILE_CHUNKS_SQL, (code_path,)).fetchall()
+                    for chunk in conn.execute(_CODE_FILE_CHUNKS_SQL, (code_query, code_path)).fetchall()
                 ]
 
             oversized = max_tokens * OVERSIZED_WHOLE_FILE_BUDGET_FRACTION
             for k, (cc, detail) in enumerate(group):
                 if cc["id"] not in ranked:
-                    # k is the MAJOR axis and j is minor (breadth-first): all
-                    # targets' position-0 chunk (preamble, or first chunk in
-                    # doc order) outrank any target's position-1 chunk, etc.
-                    # Target-major (j major) was the bug behind the rollback
-                    # gate failure — a same-seed doc that resolves two
-                    # SEPARATE symbol targets in the same file (e.g. an
-                    # earlier-defined `utc_now` and a later-defined
-                    # `generate_rollback_guide`, each its own `code_targets`
-                    # entry) would fully expand the alphabetically/lexically
-                    # first target's whole group before the second target
-                    # got a single chunk in, starving the on-topic one under
-                    # a tight budget purely by document order. j stays
-                    # bounded by MAX_CODE_NEIGHBORS_PER_SEED-1 (<=4) and k is
-                    # assumed to stay under 100 per target (largest observed
-                    # group in production data was 26 chunks) — if a target
-                    # ever produces >=100 chunks, k/100 would collide with
-                    # the next integer step of i; widen the divisor before
-                    # that becomes possible.
+                    # main's relevance-ordered rank (target-major, bm25 inside a file);
+                    # the oversized-blob penalty pushes an unsliceable whole-file
+                    # chunk to the back of its seed's band (b9b570a), and the
+                    # optional heading-relevance shift (CODE_HEADING_RELEVANCE)
+                    # moves task-stem-matching headings ahead by whole seed bands.
                     penalty = 0.5 if (
                         cc["heading"] is None and cc["token_est"] > oversized
                     ) else 0.0
                     n_match = _heading_matches(cc["heading"], task_stems)
-                    is_rel = n_match > 0
-                    # Each task stem a heading FAILS to match shifts it one full
-                    # seed band down: most-matched chunks (any seed) first, the
-                    # unmatched last, each group keeping the breadth-first order
-                    # above. Ordering by match count (not just matched/unmatched)
-                    # keeps a heading hitting one generic stem ("data") from
-                    # outranking one hitting several ("news", "features").
                     shift = seed_limit * (len(task_stems) - n_match)
                     ranked[cc["id"]] = (
-                        CODE_TIER_BASE + shift + i + penalty + k / 100.0 + j / 10000.0
+                        _code_tier_rank(CODE_TIER_BASE, i, j, k) + penalty + shift
                     )
-                    if is_rel:
+                    if n_match > 0:
                         relevant.add(cc["id"])
                     meta[cc["id"]] = cc
                     provenance[cc["id"]] = "code_ref"
@@ -424,15 +567,53 @@ def retrieve(
                     via[cc["id"]] = row["path"]
 
     ordered = sorted(ranked.items(), key=lambda kv: kv[1])
-    selected, running = [], 0
+
+    # Budget reservation for the code tier.
+    #
+    # Code chunks are ranked strictly below every doc tier (CODE_TIER_BASE
+    # is seed_limit*2), so a single greedy pass lets the doc tiers consume
+    # the entire budget before the code tier is reached at all. That is not
+    # hypothetical: with code_fts ranking landing the right chunk first in
+    # its tier, the fixture corpus at 1800 tokens spent 1791 on six seeds
+    # and cut `generate_rollback_guide` anyway -- correctly ranked, never
+    # selected. The greedy fill's `continue` then made it worse by
+    # admitting a smaller, lower-ranked chunk in the cut one's place.
+    #
+    # So fill in two passes: doc tiers against a reduced ceiling, then the
+    # code tier against the full budget (it inherits whatever the doc pass
+    # left unspent, so the reservation is a floor for code, not a cap).
+    #
+    # The reserve is capped at what the code tier can actually use, so a
+    # task with no code candidates reserves nothing and this is byte-for-
+    # byte today's behavior. That cap is what keeps this from taxing every
+    # doc-only query for a tier it isn't using.
+    code_ids = [cid for cid, _ in ordered if provenance[cid] == "code_ref"]
+    doc_ids = [cid for cid, _ in ordered if provenance[cid] != "code_ref"]
+    code_demand = sum(meta[cid]["token_est"] for cid in code_ids)
+    code_reserve = min(int(max_tokens * CODE_TIER_BUDGET_SHARE), code_demand)
+
     selected_ids: set[int] = set()
-    for chunk_id, _rank in ordered:
-        m = meta[chunk_id]
-        if running + m["token_est"] > max_tokens and selected:
-            continue
-        selected.append(m)
-        selected_ids.add(chunk_id)
-        running += m["token_est"]
+    running = 0
+
+    def _fill(candidate_ids: list[int], ceiling: int) -> None:
+        nonlocal running
+        for chunk_id in candidate_ids:
+            m = meta[chunk_id]
+            # `and selected_ids` preserves the original guarantee that the
+            # single highest-ranked candidate is admitted even when it alone
+            # blows the budget -- an empty pack is worse than an over-budget
+            # one. Only the globally-first candidate gets that exemption.
+            if running + m["token_est"] > ceiling and selected_ids:
+                continue
+            selected_ids.add(chunk_id)
+            running += m["token_est"]
+
+    _fill(doc_ids, max_tokens - code_reserve)
+    _fill(code_ids, max_tokens)
+
+    # Rebuilt from `ordered` rather than from fill order, so the pack stays
+    # in rank order exactly as the single-pass fill produced it.
+    selected = [meta[cid] for cid, _ in ordered if cid in selected_ids]
 
     # Counterfactual: candidates that scored into `ranked` but the budget
     # trim above didn't select -- this is what a link/code_ref/symbol tier
@@ -499,6 +680,7 @@ def retrieve(
         "confidence": confidence,
         "budget": max_tokens,
         "code_tier_room": code_tier_room,
+        "code_reserve": code_reserve,
         "total_tokens": running,
         "chunks": chunks,
         "budget_cut": budget_cut,
