@@ -29,3 +29,10 @@ docgraph_out.txt
 
 # Local Claude Code project notes (not shared via git)
 CLAUDE.md
+
+.claude/settings.local.json
+
+# Local viewer checks can contain private vault titles
+/db/before.png
+/db/after.png
+/db/mobile.png

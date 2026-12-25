@@ -20,6 +20,7 @@ that only shares generic words like "reset"/"boundary" with the task):
 """
 import hashlib
 import json
+import posixpath
 import os
 import re
 import sqlite3
@@ -277,6 +278,79 @@ MAX_SYMBOL_FANOUT = 5
 # discarded and degraded to the filename-only fallback (all chunks in the
 # file, document order) rather than truncated to an arbitrary subset.
 
+OVERSIZED_WHOLE_FILE_BUDGET_FRACTION = 0.25
+# A *whole-file* code chunk (heading IS NULL) claiming more than this share of
+# the entire token budget is an unsliceable script — `code_chunks.py`'s
+# def/class slicer found no top-level structure, so the file is one indivisible
+# blob (rl-stocks: `scripts/analyze_reward_divergence.py`, 444 lines, zero
+# top-level defs, 4413 tokens = 55% of a default pack). Admitted first, it
+# starves every other code target; there is no way to trim it, so it defers to
+# the back of its own seed's code band instead.
+#
+# Expressed as a fraction of the budget rather than an absolute token count on
+# purpose: the harm is "one chunk eats the pack", which is inherently relative,
+# and a fixed constant would have to be tuned against whichever file we last
+# looked at. Two things are deliberately exempt: a sliceable file's small
+# preamble (heading IS NULL but tiny), and every symbol chunk (heading NOT
+# NULL) — a large named function is often exactly the answer, so size alone
+# is not grounds to demote it.
+
+
+CODE_HEADING_RELEVANCE = True
+# Retrieve-time, killable without reindexing. A code chunk whose heading (def /
+# class name, e.g. "generate_rollback_guide", "TradingEnv > step") shares a word
+# stem with the task is "relevant"; chunks are ordered by how many task stems
+# their heading matches (more first, from any seed), then unmatched chunks;
+# within each match-count group the breadth-first order, the oversized penalty
+# and the seed bands are unchanged. Code ranks never drop below
+# CODE_TIER_BASE, so seed/link tiers are untouched. Replaces corpus-wide
+# in-degree demotion, which the 2026-11-23 replay refuted (useful chunks live in
+# heavily-referenced files too).
+
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+CODE_HEADING_NOISE = frozenset({"init", "self", "main", "get", "set", "run", "test"})
+_TASK_STOPWORDS = frozenset({
+    "how", "does", "what", "the", "for", "and", "this", "that", "with", "from",
+    "into", "about", "when", "why", "which", "where", "are", "was", "has", "have",
+    "can", "should", "explain", "work", "works", "change", "changed",
+    # Generic function words: "one"/"two" in a task title matched run_one_multiplier
+    # on a second corpus (coinbase-rl-bot) -- same failure as "data" in legacy-19.
+    "one", "two", "all", "any", "new", "use", "used", "using", "per", "not", "but",
+    "our", "its", "you", "your", "also", "than", "then", "them", "they", "out",
+    # Generic task verbs ("write tests for X" matched _write_summary, "what does X
+    # compute" matched compute_metrics): they name the request, not the code.
+    "write", "show", "list", "find", "make", "build", "create", "add", "fix",
+    "compute", "calculate", "describe", "tell", "give", "need", "want", "did",
+})
+
+
+def _identifier_stems(text: str | None) -> set[str]:
+    """Word stems of an identifier or phrase: CamelCase and snake_case are split,
+    tokens shorter than 3 chars dropped, then 5-char prefix (_stem_key)."""
+    if not text:
+        return set()
+    spaced = _CAMEL_RE.sub(r"\1 \2", text)
+    return {_stem_key(t) for t in re.findall(r"[A-Za-z0-9]+", spaced) if len(t) > 2}
+
+
+def _task_stems(task: str) -> set[str]:
+    # From the raw task, not _fts_words: that lowercases first, so "ExitManager"
+    # would stay one token and never match an `exit_manager`-style heading.
+    spaced = _CAMEL_RE.sub(r"\1 \2", task)
+    return {
+        _stem_key(t) for t in re.findall(r"[A-Za-z0-9]+", spaced)
+        if len(t) > 2 and t.lower() not in _TASK_STOPWORDS
+    } - CODE_HEADING_NOISE
+
+
+def _heading_matches(heading: str | None, task_stems: set[str]) -> int:
+    """How many distinct task stems the heading shares (0 = not relevant)."""
+    return len((_identifier_stems(heading) - CODE_HEADING_NOISE) & task_stems)
+
+
+def _heading_relevant(heading: str | None, task_stems: set[str]) -> bool:
+    return _heading_matches(heading, task_stems) > 0
+
 
 def retrieve(
     repo_root: Path,
@@ -327,6 +401,7 @@ def retrieve(
     provenance: dict[int, str] = {}
     tier_detail: dict[int, str] = {}
     via: dict[int, str] = {}
+    relevant: set[int] = set()
     for i, row in enumerate(seeds):
         ranked[row["id"]] = float(i)
         meta[row["id"]] = row
@@ -400,6 +475,7 @@ def retrieve(
     # formula below, and bm25 only decides j and k within it.
     code_query = _fts_query(words, "OR")
     CODE_TIER_BASE = seed_limit * 2
+    task_stems = _task_stems(task) if CODE_HEADING_RELEVANCE else set()
     path_scores: dict[str, float | None] = {
         r["path"]: r["score"] for r in conn.execute(_CODE_PATH_SCORE_SQL, (code_query,))
     }
@@ -413,8 +489,16 @@ def retrieve(
         # relevance instead of by filename. Unmatched files keep alphabetical
         # order and stay last, identical to today when nothing matches.
         def _target_sort_key(ct):
-            score = path_scores.get(split_code_key(ct["target"])[0])
-            return (score is None, score if score is not None else 0.0, ct["target"])
+            t_path, t_heading = split_code_key(ct["target"])
+            score = path_scores.get(t_path)
+            # Task stems matched by the file's own name or the symbol name lead,
+            # BEFORE bm25 and BEFORE the per-seed cap truncates. bm25 over the OR
+            # query is polluted by stopword-like terms ("for", "write"): on
+            # rl-stocks "write tests for ExitManager" scored exit_manager.py
+            # sixth of six targets and the cap of 5 dropped it entirely.
+            name_stems = _identifier_stems(posixpath.splitext(posixpath.basename(t_path))[0]) | _identifier_stems(t_heading)
+            n_name = len((name_stems - CODE_HEADING_NOISE) & task_stems)
+            return (-n_name, score is None, score if score is not None else 0.0, ct["target"])
 
         code_targets = sorted(code_targets, key=_target_sort_key)[:MAX_CODE_NEIGHBORS_PER_SEED]
         for j, ct in enumerate(code_targets):
@@ -459,9 +543,24 @@ def retrieve(
                     for chunk in conn.execute(_CODE_FILE_CHUNKS_SQL, (code_query, code_path)).fetchall()
                 ]
 
+            oversized = max_tokens * OVERSIZED_WHOLE_FILE_BUDGET_FRACTION
             for k, (cc, detail) in enumerate(group):
                 if cc["id"] not in ranked:
-                    ranked[cc["id"]] = _code_tier_rank(CODE_TIER_BASE, i, j, k)
+                    # main's relevance-ordered rank (target-major, bm25 inside a file);
+                    # the oversized-blob penalty pushes an unsliceable whole-file
+                    # chunk to the back of its seed's band (b9b570a), and the
+                    # optional heading-relevance shift (CODE_HEADING_RELEVANCE)
+                    # moves task-stem-matching headings ahead by whole seed bands.
+                    penalty = 0.5 if (
+                        cc["heading"] is None and cc["token_est"] > oversized
+                    ) else 0.0
+                    n_match = _heading_matches(cc["heading"], task_stems)
+                    shift = seed_limit * (len(task_stems) - n_match)
+                    ranked[cc["id"]] = (
+                        _code_tier_rank(CODE_TIER_BASE, i, j, k) + penalty + shift
+                    )
+                    if n_match > 0:
+                        relevant.add(cc["id"])
                     meta[cc["id"]] = cc
                     provenance[cc["id"]] = "code_ref"
                     tier_detail[cc["id"]] = detail
@@ -528,6 +627,7 @@ def retrieve(
             "provenance": provenance[chunk_id],
             "tier_detail": tier_detail.get(chunk_id),
             "via": via.get(chunk_id),
+            "relevant": chunk_id in relevant,
             "rank": rank,
             "token_est": meta[chunk_id]["token_est"],
         }
@@ -562,14 +662,24 @@ def retrieve(
             "provenance": provenance[chunk_id],
             "tier_detail": tier_detail.get(chunk_id),
             "via": via.get(chunk_id),
+            "relevant": chunk_id in relevant,
             "body": body,
         })
 
     conn.close()
+    confidence = _assess_confidence(words, query_used, seeds, chunks)
+    # Room the code tier actually had: budget minus everything non-code_ref
+    # that was selected. The confound under every per-tier precision number
+    # (V5 WS4) -- computed here, not in _log_query, so serve.py sees it too.
+    code_tier_room = max_tokens - sum(
+        c["token_est"] for c in chunks if c["provenance"] != "code_ref"
+    )
     result = {
         "task": task,
         "query_used": query_used,
+        "confidence": confidence,
         "budget": max_tokens,
+        "code_tier_room": code_tier_room,
         "code_reserve": code_reserve,
         "total_tokens": running,
         "chunks": chunks,
@@ -577,6 +687,46 @@ def retrieve(
     }
     _log_query(result)
     return result
+
+
+WEAK_COVERAGE_FLOOR = 0.5
+# A pack is "weak" when even its best seed chunk contains fewer than this
+# fraction of the task's significant words. Tunable without reindexing.
+
+
+def _stem_key(word: str) -> str:
+    return word.lower()[:5]  # crude prefix stem, only for coverage heuristics
+
+
+def _assess_confidence(words: list[str], query_used: str, seeds, chunks: list[dict]) -> dict:
+    """Honesty signal: does this pack plausibly answer the task, or is it
+    whatever FTS could scrape together? Deliberately NOT based on query_used
+    alone -- an AND match on one generic hub doc is weak too -- so it combines
+    lexical coverage of the best seed chunk with absence of non-seed support."""
+    seed_chunks = [c for c in chunks if c["provenance"] == "seed"]
+    keys = {_stem_key(w) for w in words}
+    best = 0.0
+    for c in seed_chunks:
+        text = " ".join((c["indexed_title"], c["heading"] or "", c["body"])).lower()
+        toks = {t[:5] for t in re.findall(r"[a-z0-9]+", text)}
+        if keys:
+            best = max(best, len(keys & toks) / len(keys))
+    support = any(c["provenance"] != "seed" for c in chunks)
+    reasons = []
+    if not seeds:
+        reasons.append("no_match")
+    else:
+        if best < WEAK_COVERAGE_FLOOR:
+            reasons.append("low_coverage")
+        if query_used == "OR" and not support:
+            reasons.append("or_fallback_no_support")
+    return {
+        "weak": bool(reasons),
+        "reasons": reasons,
+        "seed_count": len(seeds),
+        "best_coverage": round(best, 2),
+        "non_seed_support": support,
+    }
 
 
 _QUERY_LOG_ENV = "DOCGRAPH_QUERY_LOG"
@@ -601,16 +751,18 @@ def _log_query(data: dict) -> None:
             "task": data["task"],
             "query_used": data["query_used"],
             "budget": data["budget"],
+            "code_tier_room": data.get("code_tier_room"),
             "total_tokens": data["total_tokens"],
             "chunks": [
                 {
                     "path": c["path"], "heading": c["heading"],
                     "provenance": c["provenance"], "tier_detail": c["tier_detail"], "via": c["via"],
-                    "rank": c["rank"], "token_est": c["token_est"],
+                    "rank": c["rank"], "token_est": c["token_est"], "relevant": c.get("relevant", False),
                 }
                 for c in data["chunks"]
             ],
             "budget_cut": data["budget_cut"],
+            "confidence": data.get("confidence"),
         }
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
@@ -632,6 +784,13 @@ def _render(data: dict) -> str:
     out = ["# DocGraph context pack", "", f"Task: {data['task']}", "",
            f"{len(data['chunks'])} chunks, ~{data['total_tokens']} tokens "
            f"(budget {data['budget']}, {data['query_used']}-matched seeds)", ""]
+    conf = data.get("confidence")
+    if conf and conf["weak"]:
+        out[-1:] = [
+            f"> WEAK PACK ({', '.join(conf['reasons'])}): best chunk covers "
+            f"{int(conf['best_coverage'] * 100)}% of the task's terms. The corpus may "
+            f"not contain an answer -- treat this as a lead, not an answer, and "
+            f"say so rather than citing it as authoritative.", ""]
     for c in data["chunks"]:
         out.append(f"## {c['indexed_title']}")
         loc = c["path"] + (f" § {c['heading']}" if c["heading"] else "")

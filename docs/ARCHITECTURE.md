@@ -6,7 +6,7 @@ at headings. The index records three retrieval edge families:
 - `colocation`: bidirectional, immediate-directory relationships;
 - `link`: directional Markdown links, capped per source document;
 - `code_ref`: directional documentation-to-code references, optionally
-  symbol-resolved to a Python def/class chunk.
+  resolved to a specific Python def/class chunk via `symbol` edges;
 
 Referenced code files are `bucket='code'` nodes with no `docs_fts` row, so a
 task query can never make one a *seed* — they are reachable only through

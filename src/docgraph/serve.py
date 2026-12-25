@@ -15,13 +15,20 @@ Usage:
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
+from contextlib import closing
+import threading
+import time
+from .watch import Watcher
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from .context import retrieve
+from .viewer_ui import RESOLUTION_CSS, RESOLUTION_JS
 from .visualize import bucket_colors_for, graph_data
 
 SERVE_TEMPLATE = """<!DOCTYPE html>
@@ -100,6 +107,7 @@ SERVE_TEMPLATE = """<!DOCTYPE html>
   }}
   #packToggle:hover {{ border-color: #58a6ff; color: #c9d1d9; }}
   #pack h2 {{ font-size: 13px; color: #e6edf3; margin: 0 0 4px 0; }}
+  #pack .weakBanner {{ background: #3d2e00; color: #d29922; border: 1px solid #d29922; border-radius: 4px; padding: 6px 8px; font-size: 12px; margin-bottom: 10px; }}
   #pack .packMeta {{ color: #8b949e; font-size: 11px; margin-bottom: 14px; }}
   #pack .chunk {{ margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid #21262d; }}
   #pack .chunk h3 {{ font-size: 12px; color: #58a6ff; margin: 0 0 2px 0; }}
@@ -141,6 +149,7 @@ SERVE_TEMPLATE = """<!DOCTYPE html>
   }}
 
   .node-circle {{ cursor: pointer; }}
+{resolution_css}
 </style>
 </head>
 <body>
@@ -164,8 +173,23 @@ SERVE_TEMPLATE = """<!DOCTYPE html>
 <svg id="graph" width="100%" height="100vh"></svg>
 <script>
 const data = {data_json};
+if (data.generation !== null) {{
+  const refresh = document.createElement("button");
+  refresh.textContent = "Graph updated · Refresh";
+  refresh.style.cssText = "position:fixed;top:12px;left:45%;z-index:100;padding:8px";
+  refresh.hidden = true;
+  refresh.onclick = () => location.reload();
+  document.body.append(refresh);
+  setInterval(async () => {{
+    try {{
+      const status = await (await fetch("/status", {{cache:"no-store"}})).json();
+      if (status.generation !== data.generation) refresh.hidden = false;
+    }} catch {{}}
+  }}, 2000);
+}}
 const bucketColors = {colors_json};
 const provenanceColors = {{ seed: "#3fb950", neighbor: "#d29922", link: "#58a6ff", code_ref: "#bc8cff" }};
+{resolution_js}
 
 const svg = d3.select("#graph");
 const width = window.innerWidth, height = window.innerHeight;
@@ -206,45 +230,44 @@ const pulseMerge = pulseFilter.append("feMerge");
 pulseMerge.append("feMergeNode").attr("in", "blur");
 pulseMerge.append("feMergeNode").attr("in", "SourceGraphic");
 
+addArrowMarkers(defs);
+
 const g = svg.append("g");
-const zoomBehavior = d3.zoom().scaleExtent([0.2, 5]).on("zoom", (e) => g.attr("transform", e.transform));
+const zoomBehavior = d3.zoom().scaleExtent([0.05, 8]).on("zoom", (e) => g.attr("transform", e.transform));
 svg.call(zoomBehavior);
 
-const sizeScale = d3.scaleSqrt().domain(d3.extent(data.nodes, d => d.tokens || 1)).range([4, 18]);
+
 
 const sim = d3.forceSimulation(data.nodes)
   .force("link", d3.forceLink(data.links).id(d => d.id).distance(70).strength(0.3))
   .force("charge", d3.forceManyBody().strength(-140))
   .force("center", d3.forceCenter(width / 2, height / 2))
-  .force("collide", d3.forceCollide(d => sizeScale(d.tokens || 1) + 5));
+  .force("collide", d3.forceCollide(d => radius(d) + 5));
 
 const linkG = g.append("g").attr("class", "links");
 const link = linkG.selectAll("line").data(data.links).join("line")
-  .attr("stroke", d => d.kind === "code_ref" ? "#bc8cff" : "#21262d")
+  .attr("stroke", linkColor)
   .attr("stroke-width", 1)
-  .attr("stroke-opacity", d => d.kind === "code_ref" ? 0.55 : 0.7)
-  .attr("stroke-dasharray", d => d.kind === "structural" ? "3,3" : null);
+  .attr("stroke-opacity", linkOpacity)
+  .attr("stroke-dasharray", linkDash)
+  .attr("marker-end", linkMarker);
 
 const nodeG = g.append("g").attr("class", "nodes");
 const node = nodeG.selectAll("circle").data(data.nodes).join("circle")
   .attr("class", "node-circle")
   .attr("r", 0)
-  .attr("fill", d => (bucketColors[d.bucket] || {{}}).fill || "#8b949e")
-  .attr("stroke", "#0d1117")
-  .attr("stroke-width", 1.5)
+  .attr("fill", tint)
+  .attr("stroke", nodeStroke)
+  .attr("stroke-width", nodeStrokeWidth)
+  .attr("stroke-dasharray", nodeDash)
   .attr("fill-opacity", 0)
   .call(d3.drag()
     .on("start", (e, d) => {{ if (!e.active) sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; }})
     .on("drag",  (e, d) => {{ d.fx = e.x; d.fy = e.y; }})
-    .on("end",   (e, d) => {{ if (!e.active) sim.alphaTarget(0); d.fx = null; d.fy = null; }}));
+    .on("end",   (e, d) => {{ if (!e.active) sim.alphaTarget(0); pin(d,!!d.pinned); }}));
 
 const adjNodes = new Map(data.nodes.map(d => [d.id, new Set()]));
-data.links.forEach(l => {{
-  const sid = typeof l.source === "object" ? l.source.id : l.source;
-  const tid = typeof l.target === "object" ? l.target.id : l.target;
-  adjNodes.get(sid)?.add(tid);
-  adjNodes.get(tid)?.add(sid);
-}});
+
 
 // ── Retrieval highlight state ───────────────────────────────────────────────
 // selection: Map path -> "seed" | "neighbor" | "link" | "code_ref", empty = no active query
@@ -252,10 +275,10 @@ let selection = new Map();
 
 function restingR(d) {{
   const sel = selection.get(d.id);
-  return sizeScale(d.tokens || 1) * (selection.has(d.id) ? (sel === "seed" ? 1.4 : 1.15) : 1);
+  return radius(d) * (selection.has(d.id) ? (sel === "seed" ? 1.4 : 1.15) : 1);
 }}
 function restingStroke(d) {{
-  return selection.has(d.id) ? provenanceColors[selection.get(d.id)] : "#0d1117";
+  return selection.has(d.id) ? provenanceColors[selection.get(d.id)] : nodeStroke(d);
 }}
 function restingFilter(d) {{
   return selection.has(d.id) ? `url(#glow-prov-${{selection.get(d.id)}})` : null;
@@ -265,12 +288,12 @@ function resetHighlight() {{
   selection = new Map();
   node.transition().duration(200)
     .attr("fill-opacity", 1).attr("filter", null)
-    .attr("r", d => sizeScale(d.tokens || 1))
-    .attr("stroke", "#0d1117").attr("stroke-width", 1.5);
+    .attr("r", d => radius(d))
+    .attr("stroke", nodeStroke).attr("stroke-width", nodeStrokeWidth);
   link.transition().duration(200)
-    .attr("stroke", l => l.kind === "code_ref" ? "#bc8cff" : "#21262d")
+    .attr("stroke", linkColor)
     .attr("stroke-width", 1)
-    .attr("stroke-opacity", l => l.kind === "code_ref" ? 0.55 : 0.7);
+    .attr("stroke-opacity", linkOpacity);
   provSectionEl.style.display = "none";
 }}
 
@@ -281,7 +304,7 @@ function applyHighlight() {{
     .attr("filter", d => restingFilter(d))
     .attr("r", d => restingR(d))
     .attr("stroke", d => restingStroke(d))
-    .attr("stroke-width", d => selection.has(d.id) ? 2 : 1.5);
+    .attr("stroke-width", d => selection.has(d.id) ? 2 : nodeStrokeWidth(d));
   link.transition().duration(200)
     .attr("stroke-opacity", 0.15);
   provSectionEl.style.display = "block";
@@ -297,7 +320,7 @@ function pulseNode(path) {{
     .attr("r", restingR(d) * 1.8).attr("stroke", "#e6edf3").attr("stroke-width", 3.5)
     .attr("filter", "url(#glow-selected-pulse)")
     .transition().delay(250).duration(450).ease(d3.easeCubicInOut)
-    .attr("r", restingR(d)).attr("stroke", restingStroke(d)).attr("stroke-width", selection.has(d.id) ? 2 : 1.5)
+    .attr("r", restingR(d)).attr("stroke", restingStroke(d)).attr("stroke-width", selection.has(d.id) ? 2 : nodeStrokeWidth(d))
     .attr("filter", restingFilter(d));
 
   const k = d3.zoomTransform(svg.node()).k;
@@ -312,69 +335,44 @@ const tooltip = d3.select("#tooltip");
 
 node
   .on("mouseover", function(e, d) {{
-    const r = sizeScale(d.tokens || 1);
+    const r = radius(d);
     d3.select(this).raise()
-      .transition().duration(180).ease(d3.easeCubicOut)
+      .transition().duration(reduced?0:180).ease(d3.easeCubicOut)
       .attr("r", r * 1.55)
       .attr("stroke-width", 2.5)
       .attr("filter", `url(#glow-${{d.bucket}})`);
 
+    if (!selection.size) {{
+      node.attr("fill-opacity", n => n === d || adjNodes.get(d.id)?.has(n.id) ? 1 : 0.15);
+    }}
     const connCount = adjNodes.get(d.id)?.size || 0;
     const sel = selection.get(d.id);
     const selLine = sel ? `<br><span style="color:${{provenanceColors[sel]}}">${{sel}} in current pack</span>` : "";
     tooltip.style("display", "block")
-      .html(`<b>${{d.title}}</b><div class="meta">${{d.path}}<br>${{d.bucket}} · ~${{d.tokens.toLocaleString()}} tokens · ${{connCount}} connection${{connCount !== 1 ? "s" : ""}}${{selLine}}</div>`);
+      .style("left", (e.clientX + 16) + "px").style("top", (e.clientY + 12) + "px")
+      .html(`<b>${{esc(d.title)}}</b><div class="meta">${{esc(d.path)}}<br>${{d.bucket}} · ~${{d.tokens.toLocaleString()}} tokens · ${{connCount}} connection${{connCount !== 1 ? "s" : ""}}${{selLine}}${{resolutionTooltip(d)}}</div>`);
   }})
   .on("mousemove", (e) => {{
     tooltip.style("left", (e.clientX + 16) + "px").style("top", (e.clientY + 12) + "px");
   }})
   .on("mouseout", function(e, d) {{
-    d3.select(this).transition().duration(220).ease(d3.easeCubicOut)
-      .attr("r", restingR(d)).attr("stroke-width", selection.has(d.id) ? 2 : 1.5)
+    d3.select(this).transition().duration(reduced?0:220).ease(d3.easeCubicOut)
+      .attr("r", restingR(d)).attr("stroke-width", selection.has(d.id) ? 2 : nodeStrokeWidth(d))
       .attr("filter", restingFilter(d));
+    if (!selection.size) node.attr("fill-opacity", 1);
     tooltip.style("display", "none");
   }});
 
 sim.on("tick", () => {{
-  link.attr("x1", d => d.source.x).attr("y1", d => d.source.y)
-      .attr("x2", d => d.target.x).attr("y2", d => d.target.y);
+  positionLinks(link);
   node.attr("cx", d => d.x).attr("cy", d => d.y);
 }});
 
-let spawned = false;
-sim.on("tick.spawn", () => {{
-  if (spawned || sim.alpha() > 0.15) return;
-  spawned = true;
-  node.each(function(d, i) {{
-    const r = sizeScale(d.tokens || 1);
-    d3.select(this).transition().delay(i * 6).duration(350).ease(d3.easeBackOut.overshoot(1.6))
-      .attr("r", r).attr("fill-opacity", 1);
-  }});
-}});
-
 const legend = d3.select("#legend");
-legend.append("div").attr("class", "sectionTitle").text("file buckets");
-Object.entries(bucketColors).forEach(([bucket, c]) => {{
-  const row = legend.append("div");
-  row.append("span").attr("class", "dot").style("background", c.fill).style("box-shadow", `0 0 6px ${{c.glow}}55`);
-  row.append("span").text(bucket).style("color", "#8b949e");
-}});
-if (data.links.some(l => l.kind === "structural")) {{
-  const row = legend.append("div");
-  row.append("span")
-    .style("width", "14px").style("height", "0")
-    .style("border-top", "1.5px dashed #6e7681")
-    .style("display", "inline-block");
-  row.append("span").text("structural tie (no direct co-location)").style("color", "#8b949e");
-}}
-if (data.links.some(l => l.kind === "code_ref")) {{
-  const row = legend.append("div");
-  row.append("span")
-    .style("width", "14px").style("height", "0")
-    .style("border-top", "1.5px solid #bc8cff")
-    .style("display", "inline-block");
-  row.append("span").text("doc → code reference").style("color", "#8b949e");
-}}
+setupAtlas();
+addViewerLegend(legend, data);
+initViewerUi();
+startAtlas();
 
 const provSection = legend.append("div").attr("id", "provSection");
 const provSectionEl = document.getElementById("provSection");
@@ -422,6 +420,10 @@ function renderPack(json) {{
     return;
   }}
   let html = `<h2>${{escapeHtml(json.task)}}</h2>`;
+  const conf = json.confidence;
+  if (conf && conf.weak) {{
+    html += `<div class="weakBanner">WEAK PACK (${{conf.reasons.join(", ")}}) — best chunk covers ${{Math.round(conf.best_coverage * 100)}}% of the task terms; the corpus may not contain an answer.</div>`;
+  }}
   html += `<div class="packMeta">${{json.chunks.length}} chunks, ~${{json.total_tokens}} tokens (budget ${{json.budget}}, ${{json.query_used}}-matched seeds)</div>`;
   for (const c of json.chunks) {{
     const loc = c.path + (c.heading ? ` § ${{c.heading}}` : "");
@@ -516,8 +518,12 @@ packContentEl.addEventListener("click", (e) => {{
 """
 
 
-def _page_html(db_path: Path, title: str) -> str:
+def _page_html(db_path: Path, title: str, generation: int | None = None, vault: str = "") -> str:
     data = graph_data(db_path)
+    data["vault"] = vault
+    data["generation"] = generation
+    data["graphId"] = hashlib.sha256(str(db_path.resolve()).encode()).hexdigest()
+    data["obsidian"] = "obsidian" in (title + db_path.stem).lower()
     structural_count = sum(1 for l in data["links"] if l.get("kind") == "structural")
     stats_label = f"{len(data['links'])} edges"
     if structural_count:
@@ -526,13 +532,27 @@ def _page_html(db_path: Path, title: str) -> str:
         title=title or db_path.stem,
         node_count=len(data["nodes"]),
         stats_label=stats_label,
-        data_json=json.dumps(data),
+        data_json=json.dumps(data).replace("<", "\\u003c"),
         colors_json=json.dumps(bucket_colors_for(data["nodes"])),
+        resolution_js=RESOLUTION_JS,
+        resolution_css=RESOLUTION_CSS,
     )
 
 
+def preview(root: Path, db: Path, path: str) -> str:
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        if not conn.execute("SELECT 1 FROM docs WHERE path=? AND bucket!='code'", (path,)).fetchone():
+            raise ValueError("Unknown note")
+    file = (root / path).resolve()
+    if not file.is_relative_to(root.resolve()) or file.suffix.lower() != ".md":
+        raise ValueError("Invalid path")
+    with file.open(encoding="utf8", errors="replace") as stream:
+        return stream.read(1200)
+
+
 class Handler(BaseHTTPRequestHandler):
-    def __init__(self, *args, repo_root: Path, db_path: Path, title: str, **kwargs):
+    def __init__(self, *args, repo_root: Path, db_path: Path, title: str, watcher: Watcher, **kwargs):
+        self.watcher = watcher
         self._repo_root = repo_root
         self._db_path = db_path
         self._title = title
@@ -549,13 +569,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (stdlib method name)
         parsed = urlparse(self.path)
 
+        status = self.watcher.status.copy()
+        if parsed.path == "/status":
+            self._send_json(200, status)
+            return
         if parsed.path == "/":
-            body = _page_html(self._db_path, self._title).encode("utf-8")
+            body = _page_html(self._db_path, self._title, status["generation"] if status["watching"] else None, self._repo_root.name).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if parsed.path == "/preview":
+            path = parse_qs(parsed.query).get("path", [""])[0]
+            try:
+                self._send_json(200, {"text": preview(self._repo_root, self._db_path, path)})
+            except (ValueError, OSError, RuntimeError):
+                self._send_json(404, {"error": "Note unavailable"})
             return
 
         if parsed.path == "/context":
@@ -584,16 +616,30 @@ class Handler(BaseHTTPRequestHandler):
         print(f"{self.address_string()} - {fmt % args}")
 
 
-def serve(repo_root: Path, db_path: Path, host: str = "127.0.0.1", port: int = 8765, title: str = "") -> None:
-    handler = partial(Handler, repo_root=repo_root.resolve(), db_path=db_path, title=title)
+def serve(repo_root: Path, db_path: Path, host: str = "127.0.0.1", port: int = 8765, title: str = "",
+          watch: bool = False, include_all: bool = False) -> None:
+    if host not in ("localhost", "127.0.0.1"):
+        raise ValueError("Only localhost is supported")
+    watcher = Watcher(repo_root, db_path, include_all, watch)
+    handler = partial(Handler, repo_root=repo_root.resolve(), db_path=db_path, title=title, watcher=watcher)
     httpd = ThreadingHTTPServer((host, port), handler)
     print(f"Serving DocGraph on http://{host}:{port}  (repo: {repo_root}, db: {db_path})")
+    worker = None
     try:
+        if watch:
+            watcher.poll(time.monotonic())
+            if not db_path.exists():
+                raise RuntimeError(watcher.status["error"])
+            worker = threading.Thread(target=watcher.run, daemon=True)
+            worker.start()
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        watcher.stop.set()
         httpd.server_close()
+        if worker is not None:
+            worker.join()
 
 
 if __name__ == "__main__":
@@ -604,5 +650,7 @@ if __name__ == "__main__":
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--title", default="")
+    p.add_argument("--watch", action="store_true")
+    p.add_argument("--all-markdown", action="store_true")
     args = p.parse_args()
-    serve(args.repo_root, args.db_path, host=args.host, port=args.port, title=args.title)
+    serve(args.repo_root, args.db_path, host=args.host, port=args.port, title=args.title, watch=args.watch, include_all=args.all_markdown)

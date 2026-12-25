@@ -8,8 +8,10 @@ rl-stocks and coinbase-rl-bot corpora.
 """
 import posixpath
 import re
+from urllib.parse import unquote
 
 _LINK_RE = re.compile(r"(!?)\[([^\]]*)\]\(([^)\s]+)\)")
+_WIKILINK_RE = re.compile(r"(!?)\[\[([^\]\n]+?)\]\]")
 _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 _EXTERNAL_SCHEMES = ("http://", "https://", "mailto:", "tel:")
@@ -60,4 +62,58 @@ def resolve_link(source_path: str, raw_target: str, known_paths: set[str]) -> st
         base = posixpath.dirname(source_path)
         target = raw_target
     normalized = posixpath.normpath(posixpath.join(base, target)) if base else posixpath.normpath(target)
-    return normalized if normalized in known_paths else None
+    if normalized in known_paths:
+        return normalized
+    decoded = unquote(normalized)  # Obsidian/Markdown editors emit %20 etc.
+    return decoded if decoded in known_paths else None
+
+
+def extract_wikilinks(body: str) -> list[str]:
+    """Return raw [[Target]] names (alias and #heading/^block stripped)."""
+    out = []
+    for is_embed, inner in _WIKILINK_RE.findall(_strip_code(body)):
+        name = inner.split("|", 1)[0].split("#", 1)[0].split("^", 1)[0].strip()
+        if not name or (is_embed and not name.lower().endswith(".md") and "." in posixpath.basename(name)):
+            continue  # embedded image/pdf etc., not a note
+        out.append(name)
+    return out
+
+
+def build_wikilink_index(known_paths: set[str]) -> dict[str, list[str]]:
+    """Lowercased stem -> paths, shallowest first (Obsidian resolves by name)."""
+    idx: dict[str, list[str]] = {}
+    for p in sorted(known_paths, key=lambda x: (x.count("/"), x)):
+        idx.setdefault(posixpath.splitext(posixpath.basename(p))[0].lower(), []).append(p)
+    return idx
+
+
+ATTACHMENTS = set("""
+png jpg jpeg gif webp svg bmp avif pdf mp3 wav ogg m4a mp4 mov webm mkv
+html htm zip xlsx xls doc docx ppt pptx drawio jsx csv canvas txt json
+""".split())
+
+
+def is_attachment(name: str) -> bool:
+    return posixpath.splitext(name)[1][1:].lower() in ATTACHMENTS
+
+
+def wiki_candidates(name: str, index: dict[str, list[str]], source: str = "") -> list[str]:
+    key = name.lower().removesuffix(".md")
+    paths = index.get(posixpath.basename(key), [])
+    if key.startswith(("./", "../")):
+        if not source:
+            return []
+        exact = posixpath.normpath(posixpath.join(posixpath.dirname(source).lower(), key))
+        if exact == ".." or exact.startswith("../"):
+            return []
+        return [p for p in paths if p.lower() == exact + ".md"]
+    if "/" in key:
+        return [p for p in paths if ("/" + p.lower()).endswith("/" + key + ".md")]
+    return paths
+
+
+def resolve_wikilink(name: str, index: dict[str, list[str]], source: str = "") -> str | None:
+    cands = wiki_candidates(name, index, source)
+    if not cands or (len(cands) > 1 and cands[0].count("/") == cands[1].count("/")):
+        return None
+    return cands[0]
