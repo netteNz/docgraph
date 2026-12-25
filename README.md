@@ -208,13 +208,60 @@ Any bucket can be excluded per-run with `--exclude-bucket`.
 - **Content-hash dedup at index time.** Mirrored files (e.g. a skill
   duplicated under `.claude/` and `.agents/`) get indexed once, not twice.
 
+## Obsidian vaults
+
+```powershell
+python -m docgraph.index E:\Obsidian db\obsidian.db --all-markdown
+python -m docgraph.audit E:\Obsidian db\obsidian.db
+python -m docgraph.audit E:\Obsidian db\obsidian.db --json
+python -m docgraph.serve E:\Obsidian db\obsidian.db --title Obsidian --watch --all-markdown
+```
+
+The audit reads indexed notes from disk. It groups unresolved wikilinks by
+target and category, lists occurrence counts by source and suggests candidates.
+Embedded images and PDFs are skipped. Ordinary attachment links are reported
+separately. Explicit `./` and `../` paths start at the source note's folder.
+
+Open [the viewer](http://127.0.0.1:8765/). **Explicit links** shows Markdown
+links and wikilinks. **Explicit links + code** adds resolved code references.
+**All** includes folder edges, structural ties and suppressed references.
+Graphs with Obsidian in the title or database name start with explicit links.
+Other graphs start with all edges. Legend choices persist per database in
+browser storage. Press `/` to search, including notes without visible edges.
+
+The graph opens fitted to the viewport. Drag the background to pan, scroll
+to zoom and press `F` to fit again. **Map** toggles a draggable overview.
+**Graph** opens display settings for folder, tag, connectivity or bucket
+coloring, node sizing, label density and note health. Recent means modified
+within 24 hours. Isolated notes have no incoming or outgoing document links,
+regardless of which relationships are currently visible.
+
+Click a note to inspect backlinks, outgoing links, tags and unresolved
+wikilinks. Pin a node to hold its position or explore one to three hops
+along visible relationships. Press `G` to return to the global view and
+Esc to dismiss the inspector. Positions, pins and camera settings stay in
+local browser storage. Reset layout clears pins and reframes the graph.
+
+Rebuild older databases to include viewer metadata and all resolved document
+links. Retrieval still skips high-fanout documents. Older databases fall back
+to the stored retrieval links. The live server provides plain-text previews
+through `GET /preview?path=...` for indexed Markdown files within the root
+(up to 1,200 characters). Open in Obsidian uses the root folder name as the
+vault name. Static exports omit both actions.
+
+Watching is optional. The server refreshes on startup, polls Markdown and
+supported code metadata every two seconds and waits for three quiet seconds
+before rebuilding. Vault mode skips hidden folders. Validated indexes replace
+the old database atomically. Click **Refresh** when notified to load the new
+graph. Check [status](http://127.0.0.1:8765/status) for the generation, last
+success, rebuild state and any error. Ctrl+C stops the server and watcher.
+
 ## Status
 
 MVP, validated against three real repos of different shapes (10, 8, and
 72-file corpora) and in live use via Claude Code. The live web graph
 (`serve.py`) closes the "real graph UI" gap — file-level highlighting only
-for now, chunk/heading-level nodes deferred. Not built: embeddings, watch
-mode, cross-repo search.
+for now, chunk/heading-level nodes deferred. Embeddings and cross-repo search remain future work.
 
 ## License
 

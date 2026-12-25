@@ -12,17 +12,18 @@ DOCS_DIR_NAMES = {"docs"}
 SKILLS_DIR_NAMES = {"skills"}
 
 
-def _excluded(path: Path, root: Path) -> bool:
-    return any(part in DEFAULT_EXCLUDES for part in path.relative_to(root).parts)
+def _excluded(path: Path, root: Path, vault: bool) -> bool:
+    return any(part in DEFAULT_EXCLUDES or (vault and part.startswith(".")) for part in path.relative_to(root).parts)
 
 
 def discover(root: Path, exclude_buckets: set[str], include_all: bool = False) -> list[tuple[Path, str]]:
     found: dict[Path, str] = {}
     if "root" not in exclude_buckets:
         for p in root.glob("*.md"):
-            found[p] = "root"
+            if not _excluded(p, root, include_all):
+                found[p] = "root"
     for p in root.rglob("*.md"):
-        if p in found or _excluded(p, root):
+        if p in found or _excluded(p, root, include_all):
             continue
         parts = p.relative_to(root).parts[:-1]
         if "docs" not in exclude_buckets and any(x in DOCS_DIR_NAMES for x in parts):
@@ -35,7 +36,7 @@ def discover(root: Path, exclude_buckets: set[str], include_all: bool = False) -
             found[p] = "vault"
     if "subdir-allcaps" not in exclude_buckets:
         for child in root.iterdir():
-            if not child.is_dir() or child.name in DEFAULT_EXCLUDES:
+            if not child.is_dir() or _excluded(child, root, include_all):
                 continue
             if child.name in DOCS_DIR_NAMES or child.name in SKILLS_DIR_NAMES:
                 continue

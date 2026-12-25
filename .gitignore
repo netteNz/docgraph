@@ -31,3 +31,8 @@ docgraph_out.txt
 CLAUDE.md
 
 .claude/settings.local.json
+
+# Local viewer checks can contain private vault titles
+/db/before.png
+/db/after.png
+/db/mobile.png

@@ -12,6 +12,7 @@ serve.py for the live, retrieval-driven version.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections import Counter, defaultdict
@@ -276,16 +277,16 @@ lm.append("feMergeNode").attr("in", "SourceGraphic");
 addArrowMarkers(defs);
 
 const g = svg.append("g");
-const zoomBehavior = d3.zoom().scaleExtent([0.2, 5]).on("zoom", (e) => g.attr("transform", e.transform));
+const zoomBehavior = d3.zoom().scaleExtent([0.05, 8]).on("zoom", (e) => g.attr("transform", e.transform));
 svg.call(zoomBehavior);
 
-const sizeScale = d3.scaleSqrt().domain(d3.extent(data.nodes, d => d.tokens || 1)).range([4, 18]);
+
 
 const sim = d3.forceSimulation(data.nodes)
   .force("link", d3.forceLink(data.links).id(d => d.id).distance(70).strength(0.3))
   .force("charge", d3.forceManyBody().strength(-140))
   .force("center", d3.forceCenter(width / 2, height / 2))
-  .force("collide", d3.forceCollide(d => sizeScale(d.tokens || 1) + 5));
+  .force("collide", d3.forceCollide(d => radius(d) + 5));
 
 // ── Links ────────────────────────────────────────────────────────────────────
 const linkG = g.append("g").attr("class", "links");
@@ -301,7 +302,7 @@ const nodeG = g.append("g").attr("class", "nodes");
 const node = nodeG.selectAll("circle").data(data.nodes).join("circle")
   .attr("class", "node-circle")
   .attr("r", 0)
-  .attr("fill", d => (bucketColors[d.bucket] || {{}}).fill || "#8b949e")
+  .attr("fill", tint)
   .attr("stroke", nodeStroke)
   .attr("stroke-width", nodeStrokeWidth)
   .attr("stroke-dasharray", nodeDash)
@@ -309,25 +310,20 @@ const node = nodeG.selectAll("circle").data(data.nodes).join("circle")
   .call(d3.drag()
     .on("start", (e, d) => {{ if (!e.active) sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; }})
     .on("drag",  (e, d) => {{ d.fx = e.x; d.fy = e.y; }})
-    .on("end",   (e, d) => {{ if (!e.active) sim.alphaTarget(0); d.fx = null; d.fy = null; }}));
+    .on("end",   (e, d) => {{ if (!e.active) sim.alphaTarget(0); pin(d,!!d.pinned); }}));
 
 // Adjacency map for hover-dim logic
 const adjNodes = new Map(data.nodes.map(d => [d.id, new Set()]));
-data.links.forEach(l => {{
-  const sid = typeof l.source === "object" ? l.source.id : l.source;
-  const tid = typeof l.target === "object" ? l.target.id : l.target;
-  adjNodes.get(sid)?.add(tid);
-  adjNodes.get(tid)?.add(sid);
-}});
+
 
 // ── Hover interactions ────────────────────────────────────────────────────────
 const tooltip = d3.select("#tooltip");
 
 node
   .on("mouseover", function(e, d) {{
-    const r = sizeScale(d.tokens || 1);
+    const r = radius(d);
     d3.select(this).raise()
-      .transition().duration(180).ease(d3.easeCubicOut)
+      .transition().duration(reduced?0:180).ease(d3.easeCubicOut)
       .attr("r", r * 1.55)
       .attr("stroke-width", 2.5)
       .attr("filter", `url(#glow-${{d.bucket}})`);
@@ -364,14 +360,14 @@ node
     const connCount = adjNodes.get(d.id)?.size || 0;
     tooltip.style("display", "block")
       .style("left", (e.clientX + 16) + "px").style("top", (e.clientY + 12) + "px")
-      .html(`<b>${{d.title}}</b><div class="meta">${{d.path}}<br>${{d.bucket}} · ~${{d.tokens.toLocaleString()}} tokens · ${{connCount}} connection${{connCount !== 1 ? "s" : ""}}${{resolutionTooltip(d)}}</div>`);
+      .html(`<b>${{esc(d.title)}}</b><div class="meta">${{esc(d.path)}}<br>${{d.bucket}} · ~${{d.tokens.toLocaleString()}} tokens · ${{connCount}} connection${{connCount !== 1 ? "s" : ""}}${{resolutionTooltip(d)}}</div>`);
   }})
   .on("mousemove", (e) => {{
     tooltip.style("left", (e.clientX + 16) + "px").style("top", (e.clientY + 12) + "px");
   }})
   .on("mouseout", function(e, d) {{
-    const r = sizeScale(d.tokens || 1);
-    d3.select(this).transition().duration(220).ease(d3.easeCubicOut)
+    const r = radius(d);
+    d3.select(this).transition().duration(reduced?0:220).ease(d3.easeCubicOut)
       .attr("r", r).attr("stroke-width", nodeStrokeWidth(d)).attr("filter", null);
 
     node.transition().duration(200).attr("fill-opacity", 1);
@@ -391,30 +387,11 @@ sim.on("tick", () => {{
 }});
 
 // ── Spawn animation: staggered pop-in once sim settles ────────────────────────
-let spawned = false;
-sim.on("tick.spawn", () => {{
-  if (spawned || sim.alpha() > 0.15) return;
-  spawned = true;
-
-  node.each(function(d, i) {{
-    const r = sizeScale(d.tokens || 1);
-    d3.select(this).transition().delay(i * 6).duration(350).ease(d3.easeBackOut.overshoot(1.6))
-      .attr("r", r).attr("fill-opacity", 1);
-  }});
-
-}});
-
-// ── Legend ────────────────────────────────────────────────────────────────────
 const legend = d3.select("#legend");
-legend.append("div").attr("class", "sectionTitle").text("file buckets");
-Object.entries(bucketColors).forEach(([bucket, c]) => {{
-  const row = legend.append("div");
-  row.append("span").attr("class", "dot").style("background", c.fill).style("box-shadow", `0 0 6px ${{c.glow}}55`);
-  row.append("span").text(bucket).style("color", "#8b949e");
-  makeToggle(row, "bucket:" + bucket);
-}});
+setupAtlas();
 addViewerLegend(legend, data);
 initViewerUi();
+startAtlas();
 </script>
 </body>
 </html>
@@ -478,6 +455,11 @@ def graph_data(db_path: Path) -> dict:
     code_ref_edges = conn.execute(
         "SELECT source, target FROM edges WHERE kind = 'code_ref'"
     ).fetchall()
+    metadata = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='viewer'").fetchone():
+        metadata = {path: json.loads(raw) for path, raw in conn.execute("SELECT * FROM viewer")}
+        doc_link_edges = [dict(source=path, target=t) for path, meta in metadata.items()
+                          for t in meta.pop("targets")]
     conn.close()
 
     nodes = []
@@ -486,6 +468,8 @@ def graph_data(db_path: Path) -> dict:
         nodes.append({
             "id": d["path"], "path": d["path"], "title": d["indexed_title"] or d["path"],
             "bucket": _code_bucket(d["path"]) if d["bucket"] == "code" else d["bucket"],
+            **metadata.get(d["path"], {}),
+            "code": d["bucket"] == "code",
             "tokens": d["token_est"],
             "resolved": a.get("resolved", {}),
             "ambiguous": a.get("ambiguous", 0),
@@ -530,6 +514,8 @@ def graph_data(db_path: Path) -> dict:
 
 def build_html(db_path: Path, title: str = "") -> str:
     data = graph_data(db_path)
+    data["graphId"] = hashlib.sha256(str(db_path.resolve()).encode()).hexdigest()
+    data["obsidian"] = "obsidian" in (title + db_path.stem).lower()
     nodes, links = data["nodes"], data["links"]
     structural_count = sum(1 for l in links if l.get("kind") == "structural")
 
@@ -541,7 +527,7 @@ def build_html(db_path: Path, title: str = "") -> str:
         title=title or db_path.stem,
         node_count=len(nodes),
         stats_label=stats_label,
-        data_json=json.dumps(data),
+        data_json=json.dumps(data).replace("<", "\\u003c"),
         colors_json=json.dumps(bucket_colors_for(nodes)),
         resolution_js=RESOLUTION_JS,
         resolution_css=RESOLUTION_CSS,

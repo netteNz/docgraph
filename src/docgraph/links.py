@@ -73,7 +73,7 @@ def extract_wikilinks(body: str) -> list[str]:
     out = []
     for is_embed, inner in _WIKILINK_RE.findall(_strip_code(body)):
         name = inner.split("|", 1)[0].split("#", 1)[0].split("^", 1)[0].strip()
-        if not name or (is_embed and not name.lower().endswith(".md") and "." in name):
+        if not name or (is_embed and not name.lower().endswith(".md") and "." in posixpath.basename(name)):
             continue  # embedded image/pdf etc., not a note
         out.append(name)
     return out
@@ -87,16 +87,33 @@ def build_wikilink_index(known_paths: set[str]) -> dict[str, list[str]]:
     return idx
 
 
-def resolve_wikilink(name: str, index: dict[str, list[str]]) -> str | None:
-    """Resolve by path-or-stem; ambiguity resolved only by a unique shallowest
-    match (same 'no edges beats wrong edges' rule as code refs)."""
-    key = posixpath.splitext(name)[0].lower() if name.lower().endswith(".md") else name.lower()
-    cands = index.get(posixpath.basename(key), [])
+ATTACHMENTS = set("""
+png jpg jpeg gif webp svg bmp avif pdf mp3 wav ogg m4a mp4 mov webm mkv
+html htm zip xlsx xls doc docx ppt pptx drawio jsx csv canvas txt json
+""".split())
+
+
+def is_attachment(name: str) -> bool:
+    return posixpath.splitext(name)[1][1:].lower() in ATTACHMENTS
+
+
+def wiki_candidates(name: str, index: dict[str, list[str]], source: str = "") -> list[str]:
+    key = name.lower().removesuffix(".md")
+    paths = index.get(posixpath.basename(key), [])
+    if key.startswith(("./", "../")):
+        if not source:
+            return []
+        exact = posixpath.normpath(posixpath.join(posixpath.dirname(source).lower(), key))
+        if exact == ".." or exact.startswith("../"):
+            return []
+        return [p for p in paths if p.lower() == exact + ".md"]
     if "/" in key:
-        cands = [c for c in cands if posixpath.splitext(c)[0].lower().endswith(key)]
-    if not cands:
+        return [p for p in paths if ("/" + p.lower()).endswith("/" + key + ".md")]
+    return paths
+
+
+def resolve_wikilink(name: str, index: dict[str, list[str]], source: str = "") -> str | None:
+    cands = wiki_candidates(name, index, source)
+    if not cands or (len(cands) > 1 and cands[0].count("/") == cands[1].count("/")):
         return None
-    if len(cands) == 1:
-        return cands[0]
-    d = [c.count("/") for c in cands]
-    return cands[0] if d.count(d[0]) == 1 else None
+    return cands[0]

@@ -21,7 +21,11 @@ Schema decisions each trace to a specific finding from the audit phase
 """
 import hashlib
 import re
+import json
 import sqlite3
+import tempfile
+import time
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 
 import frontmatter  # python-frontmatter
@@ -33,9 +37,9 @@ from .code_refs import (
     CODE_EXTENSIONS, MAX_CODE_REFS_PER_DOC, extract_code_mentions, extract_symbol_mentions,
     resolve_code_ref_detailed, resolve_symbol_ref, split_code_key,
 )
-from .discover import DEFAULT_EXCLUDES, discover  # the validated 4-bucket rule
+from .discover import _excluded, discover  # the validated 4-bucket rule
 from .links import (MAX_LINK_FANOUT, build_wikilink_index, extract_links,
-                    extract_wikilinks, resolve_link, resolve_wikilink)
+                    extract_wikilinks, is_attachment, wiki_candidates, resolve_link, resolve_wikilink)
 from .sections import is_chunking_candidate, split_sections, token_est as _token_est_shared
 
 H1_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
@@ -81,7 +85,46 @@ def _resolve_title(post: frontmatter.Post, body: str, path: Path) -> str:
 def build(repo_root: Path, db_path: Path, exclude_buckets: set[str] | None = None,
           include_all: bool = False) -> dict:
     repo_root = repo_root.resolve()
-    conn = sqlite3.connect(db_path)
+    if not repo_root.is_dir():
+        raise NotADirectoryError(repo_root)
+    db_path = Path(db_path)
+    with tempfile.NamedTemporaryFile(dir=db_path.parent, prefix=db_path.name + ".", delete=False) as f:
+        temp = Path(f.name)
+    try:
+        with closing(sqlite3.connect(temp)) as conn:
+            result = _populate(conn, repo_root, db_path, exclude_buckets, include_all)
+            _validate(conn, result["files"] + result["code_files_indexed"])
+        for attempt in range(6):
+            try:
+                temp.replace(db_path)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.05 * 2**attempt)
+        return result
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _validate(conn: sqlite3.Connection, expected: int) -> None:
+    if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise ValueError("SQLite integrity check failed")
+    if conn.execute("SELECT count(*) FROM docs").fetchone()[0] != expected:
+        raise ValueError("Document count mismatch")
+    endpoints = {row[0] for row in conn.execute("SELECT path FROM docs")}
+    endpoints.update(row[0] for row in conn.execute(
+        "SELECT path || '#' || heading FROM chunks WHERE heading IS NOT NULL"))
+    for (meta,) in conn.execute("SELECT metadata FROM viewer"):
+        if not endpoints.issuperset(json.loads(meta)["targets"]):
+            raise ValueError("Invalid viewer target")
+    for source, target in conn.execute("SELECT source, target FROM edges"):
+        if source not in endpoints or target not in endpoints:
+            raise ValueError(f"Invalid edge {source} -> {target}")
+
+
+def _populate(conn: sqlite3.Connection, repo_root: Path, db_path: Path,
+              exclude_buckets: set[str] | None, include_all: bool) -> dict:
     conn.executescript(DROP + SCHEMA)  # always rebuild clean — no stale-state carryover
 
     discovered = discover(repo_root, exclude_buckets or set(), include_all)
@@ -90,9 +133,14 @@ def build(repo_root: Path, db_path: Path, exclude_buckets: set[str] | None = Non
         raw = path.read_text(encoding="utf-8", errors="replace")
         post = frontmatter.loads(raw)
         body = post.content
+        tags = post.get("tags") or []
+        if not isinstance(tags, list):
+            tags = str(tags).replace(",", " ").split()
         rel = path.relative_to(repo_root).as_posix()
         rows.append({
             "path": rel,
+            "tags": [str(t).strip().lstrip("#").lower() for t in tags if str(t).strip()],
+            "modified": path.stat().st_mtime,
             "parent": PurePosixPath(rel).parent.as_posix(),
             "bucket": bucket,
             "title": _resolve_title(post, body, path),
@@ -108,7 +156,7 @@ def build(repo_root: Path, db_path: Path, exclude_buckets: set[str] | None = Non
     _insert(conn, rows)
     edge_result = _build_colocation_edges(conn, rows)  # decision B, parent-scoped, size-capped
     link_result = _build_link_edges(conn, rows)  # V2: directional, doc-level, hub-capped
-    code_result = _build_code_edges(conn, repo_root, rows)  # V3/V4: directional, doc-level, hub-capped
+    code_result = _build_code_edges(conn, repo_root, rows, include_all)  # V3/V4: directional, doc-level, hub-capped
 
     conn.commit()
     stats = {
@@ -128,7 +176,6 @@ def build(repo_root: Path, db_path: Path, exclude_buckets: set[str] | None = Non
         "code_resolved_by_method": code_result["resolved_by_method"],
         "symbol_edges": code_result["symbol_edges"],
     }
-    conn.close()
     return stats
 
 
@@ -233,12 +280,21 @@ def _build_link_edges(conn: sqlite3.Connection, rows: list[dict]) -> dict:
                 dead_links += 1
             elif target != r["path"]:
                 targets.add(target)
+        issues = {}
         for name in extract_wikilinks(r["body"]):
-            target = resolve_wikilink(name, wiki_index)
+            target = resolve_wikilink(name, wiki_index, r["path"])
+            if target is None and not is_attachment(name):
+                candidates = wiki_candidates(name, wiki_index, r["path"])
+                issues[name] = dict(kind="ambiguous" if candidates else "missing",
+                                    matches=candidates or wiki_index.get(name.lower().removesuffix(".md").split("/")[-1], []))
+            if target is None and is_attachment(name):
+                continue
             if target is None:
                 dead_links += 1
             elif target != r["path"]:
                 targets.add(target)
+        meta = dict(tags=r["tags"], modified=r["modified"], issues=issues, targets=sorted(targets))
+        conn.execute("INSERT INTO viewer VALUES (?,?)", (r["path"], json.dumps(meta)))
         if len(targets) > MAX_LINK_FANOUT:
             # A link-hub doc (INDEX.md/README linking to nearly everything)
             # isn't MAX_LINK_FANOUT individually meaningful relationships —
@@ -255,12 +311,12 @@ def _build_link_edges(conn: sqlite3.Connection, rows: list[dict]) -> dict:
     return {"edges": n, "dead_links": dead_links, "hub_docs_skipped": hub_docs_skipped}
 
 
-def _discover_code_files(repo_root: Path) -> set[str]:
+def _discover_code_files(repo_root: Path, vault: bool = False) -> set[str]:
     found = set()
     for ext in CODE_EXTENSIONS:
         for p in repo_root.rglob(f"*.{ext}"):
             rel = p.relative_to(repo_root)
-            if any(part in DEFAULT_EXCLUDES for part in rel.parts):
+            if _excluded(p, repo_root, vault):
                 continue
             found.add(rel.as_posix())
     return found
@@ -296,7 +352,7 @@ def _code_chunks_for(
     return result
 
 
-def _build_code_edges(conn: sqlite3.Connection, repo_root: Path, rows: list[dict]) -> dict:
+def _build_code_edges(conn: sqlite3.Connection, repo_root: Path, rows: list[dict], vault: bool = False) -> dict:
     # Reference-driven: a code file only gets inserted into docs/chunks if at
     # least one doc actually mentions it — this is not "index all code in
     # the repo." No docs_fts row for code chunks, which is the key mechanism
@@ -309,7 +365,7 @@ def _build_code_edges(conn: sqlite3.Connection, repo_root: Path, rows: list[dict
     # skip the generic dedup/co-location pipeline entirely — a fully
     # separate insertion path so this can't destabilize the existing
     # markdown pipeline.
-    known_code_paths = _discover_code_files(repo_root)
+    known_code_paths = _discover_code_files(repo_root, vault)
     doc_paths = {r["path"] for r in rows}
 
     n, dead_refs, ambiguous_refs, hub_docs_skipped = 0, 0, 0, 0
@@ -488,6 +544,7 @@ def _build_code_edges(conn: sqlite3.Connection, repo_root: Path, rows: list[dict
 DROP = """
 DROP TABLE IF EXISTS docs;
 DROP TABLE IF EXISTS chunks;
+DROP TABLE IF EXISTS viewer;
 DROP TABLE IF EXISTS edges;
 DROP TABLE IF EXISTS docs_fts;
 DROP TABLE IF EXISTS code_ref_audit;
@@ -496,6 +553,7 @@ DROP TABLE IF EXISTS code_fts;
 """
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS viewer(path TEXT PRIMARY KEY REFERENCES docs(path), metadata TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS docs (
     id            INTEGER PRIMARY KEY,
     path          TEXT UNIQUE NOT NULL,

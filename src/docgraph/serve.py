@@ -15,7 +15,13 @@ Usage:
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
+from contextlib import closing
+import threading
+import time
+from .watch import Watcher
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -167,6 +173,20 @@ SERVE_TEMPLATE = """<!DOCTYPE html>
 <svg id="graph" width="100%" height="100vh"></svg>
 <script>
 const data = {data_json};
+if (data.generation !== null) {{
+  const refresh = document.createElement("button");
+  refresh.textContent = "Graph updated · Refresh";
+  refresh.style.cssText = "position:fixed;top:12px;left:45%;z-index:100;padding:8px";
+  refresh.hidden = true;
+  refresh.onclick = () => location.reload();
+  document.body.append(refresh);
+  setInterval(async () => {{
+    try {{
+      const status = await (await fetch("/status", {{cache:"no-store"}})).json();
+      if (status.generation !== data.generation) refresh.hidden = false;
+    }} catch {{}}
+  }}, 2000);
+}}
 const bucketColors = {colors_json};
 const provenanceColors = {{ seed: "#3fb950", neighbor: "#d29922", link: "#58a6ff", code_ref: "#bc8cff" }};
 {resolution_js}
@@ -213,16 +233,16 @@ pulseMerge.append("feMergeNode").attr("in", "SourceGraphic");
 addArrowMarkers(defs);
 
 const g = svg.append("g");
-const zoomBehavior = d3.zoom().scaleExtent([0.2, 5]).on("zoom", (e) => g.attr("transform", e.transform));
+const zoomBehavior = d3.zoom().scaleExtent([0.05, 8]).on("zoom", (e) => g.attr("transform", e.transform));
 svg.call(zoomBehavior);
 
-const sizeScale = d3.scaleSqrt().domain(d3.extent(data.nodes, d => d.tokens || 1)).range([4, 18]);
+
 
 const sim = d3.forceSimulation(data.nodes)
   .force("link", d3.forceLink(data.links).id(d => d.id).distance(70).strength(0.3))
   .force("charge", d3.forceManyBody().strength(-140))
   .force("center", d3.forceCenter(width / 2, height / 2))
-  .force("collide", d3.forceCollide(d => sizeScale(d.tokens || 1) + 5));
+  .force("collide", d3.forceCollide(d => radius(d) + 5));
 
 const linkG = g.append("g").attr("class", "links");
 const link = linkG.selectAll("line").data(data.links).join("line")
@@ -236,7 +256,7 @@ const nodeG = g.append("g").attr("class", "nodes");
 const node = nodeG.selectAll("circle").data(data.nodes).join("circle")
   .attr("class", "node-circle")
   .attr("r", 0)
-  .attr("fill", d => (bucketColors[d.bucket] || {{}}).fill || "#8b949e")
+  .attr("fill", tint)
   .attr("stroke", nodeStroke)
   .attr("stroke-width", nodeStrokeWidth)
   .attr("stroke-dasharray", nodeDash)
@@ -244,15 +264,10 @@ const node = nodeG.selectAll("circle").data(data.nodes).join("circle")
   .call(d3.drag()
     .on("start", (e, d) => {{ if (!e.active) sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; }})
     .on("drag",  (e, d) => {{ d.fx = e.x; d.fy = e.y; }})
-    .on("end",   (e, d) => {{ if (!e.active) sim.alphaTarget(0); d.fx = null; d.fy = null; }}));
+    .on("end",   (e, d) => {{ if (!e.active) sim.alphaTarget(0); pin(d,!!d.pinned); }}));
 
 const adjNodes = new Map(data.nodes.map(d => [d.id, new Set()]));
-data.links.forEach(l => {{
-  const sid = typeof l.source === "object" ? l.source.id : l.source;
-  const tid = typeof l.target === "object" ? l.target.id : l.target;
-  adjNodes.get(sid)?.add(tid);
-  adjNodes.get(tid)?.add(sid);
-}});
+
 
 // ── Retrieval highlight state ───────────────────────────────────────────────
 // selection: Map path -> "seed" | "neighbor" | "link" | "code_ref", empty = no active query
@@ -260,7 +275,7 @@ let selection = new Map();
 
 function restingR(d) {{
   const sel = selection.get(d.id);
-  return sizeScale(d.tokens || 1) * (selection.has(d.id) ? (sel === "seed" ? 1.4 : 1.15) : 1);
+  return radius(d) * (selection.has(d.id) ? (sel === "seed" ? 1.4 : 1.15) : 1);
 }}
 function restingStroke(d) {{
   return selection.has(d.id) ? provenanceColors[selection.get(d.id)] : nodeStroke(d);
@@ -273,7 +288,7 @@ function resetHighlight() {{
   selection = new Map();
   node.transition().duration(200)
     .attr("fill-opacity", 1).attr("filter", null)
-    .attr("r", d => sizeScale(d.tokens || 1))
+    .attr("r", d => radius(d))
     .attr("stroke", nodeStroke).attr("stroke-width", nodeStrokeWidth);
   link.transition().duration(200)
     .attr("stroke", linkColor)
@@ -320,27 +335,31 @@ const tooltip = d3.select("#tooltip");
 
 node
   .on("mouseover", function(e, d) {{
-    const r = sizeScale(d.tokens || 1);
+    const r = radius(d);
     d3.select(this).raise()
-      .transition().duration(180).ease(d3.easeCubicOut)
+      .transition().duration(reduced?0:180).ease(d3.easeCubicOut)
       .attr("r", r * 1.55)
       .attr("stroke-width", 2.5)
       .attr("filter", `url(#glow-${{d.bucket}})`);
 
+    if (!selection.size) {{
+      node.attr("fill-opacity", n => n === d || adjNodes.get(d.id)?.has(n.id) ? 1 : 0.15);
+    }}
     const connCount = adjNodes.get(d.id)?.size || 0;
     const sel = selection.get(d.id);
     const selLine = sel ? `<br><span style="color:${{provenanceColors[sel]}}">${{sel}} in current pack</span>` : "";
     tooltip.style("display", "block")
       .style("left", (e.clientX + 16) + "px").style("top", (e.clientY + 12) + "px")
-      .html(`<b>${{d.title}}</b><div class="meta">${{d.path}}<br>${{d.bucket}} · ~${{d.tokens.toLocaleString()}} tokens · ${{connCount}} connection${{connCount !== 1 ? "s" : ""}}${{selLine}}${{resolutionTooltip(d)}}</div>`);
+      .html(`<b>${{esc(d.title)}}</b><div class="meta">${{esc(d.path)}}<br>${{d.bucket}} · ~${{d.tokens.toLocaleString()}} tokens · ${{connCount}} connection${{connCount !== 1 ? "s" : ""}}${{selLine}}${{resolutionTooltip(d)}}</div>`);
   }})
   .on("mousemove", (e) => {{
     tooltip.style("left", (e.clientX + 16) + "px").style("top", (e.clientY + 12) + "px");
   }})
   .on("mouseout", function(e, d) {{
-    d3.select(this).transition().duration(220).ease(d3.easeCubicOut)
+    d3.select(this).transition().duration(reduced?0:220).ease(d3.easeCubicOut)
       .attr("r", restingR(d)).attr("stroke-width", selection.has(d.id) ? 2 : nodeStrokeWidth(d))
       .attr("filter", restingFilter(d));
+    if (!selection.size) node.attr("fill-opacity", 1);
     tooltip.style("display", "none");
   }});
 
@@ -349,27 +368,11 @@ sim.on("tick", () => {{
   node.attr("cx", d => d.x).attr("cy", d => d.y);
 }});
 
-let spawned = false;
-sim.on("tick.spawn", () => {{
-  if (spawned || sim.alpha() > 0.15) return;
-  spawned = true;
-  node.each(function(d, i) {{
-    const r = sizeScale(d.tokens || 1);
-    d3.select(this).transition().delay(i * 6).duration(350).ease(d3.easeBackOut.overshoot(1.6))
-      .attr("r", r).attr("fill-opacity", 1);
-  }});
-}});
-
 const legend = d3.select("#legend");
-legend.append("div").attr("class", "sectionTitle").text("file buckets");
-Object.entries(bucketColors).forEach(([bucket, c]) => {{
-  const row = legend.append("div");
-  row.append("span").attr("class", "dot").style("background", c.fill).style("box-shadow", `0 0 6px ${{c.glow}}55`);
-  row.append("span").text(bucket).style("color", "#8b949e");
-  makeToggle(row, "bucket:" + bucket);
-}});
+setupAtlas();
 addViewerLegend(legend, data);
 initViewerUi();
+startAtlas();
 
 const provSection = legend.append("div").attr("id", "provSection");
 const provSectionEl = document.getElementById("provSection");
@@ -515,8 +518,12 @@ packContentEl.addEventListener("click", (e) => {{
 """
 
 
-def _page_html(db_path: Path, title: str) -> str:
+def _page_html(db_path: Path, title: str, generation: int | None = None, vault: str = "") -> str:
     data = graph_data(db_path)
+    data["vault"] = vault
+    data["generation"] = generation
+    data["graphId"] = hashlib.sha256(str(db_path.resolve()).encode()).hexdigest()
+    data["obsidian"] = "obsidian" in (title + db_path.stem).lower()
     structural_count = sum(1 for l in data["links"] if l.get("kind") == "structural")
     stats_label = f"{len(data['links'])} edges"
     if structural_count:
@@ -525,15 +532,27 @@ def _page_html(db_path: Path, title: str) -> str:
         title=title or db_path.stem,
         node_count=len(data["nodes"]),
         stats_label=stats_label,
-        data_json=json.dumps(data),
+        data_json=json.dumps(data).replace("<", "\\u003c"),
         colors_json=json.dumps(bucket_colors_for(data["nodes"])),
         resolution_js=RESOLUTION_JS,
         resolution_css=RESOLUTION_CSS,
     )
 
 
+def preview(root: Path, db: Path, path: str) -> str:
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        if not conn.execute("SELECT 1 FROM docs WHERE path=? AND bucket!='code'", (path,)).fetchone():
+            raise ValueError("Unknown note")
+    file = (root / path).resolve()
+    if not file.is_relative_to(root.resolve()) or file.suffix.lower() != ".md":
+        raise ValueError("Invalid path")
+    with file.open(encoding="utf8", errors="replace") as stream:
+        return stream.read(1200)
+
+
 class Handler(BaseHTTPRequestHandler):
-    def __init__(self, *args, repo_root: Path, db_path: Path, title: str, **kwargs):
+    def __init__(self, *args, repo_root: Path, db_path: Path, title: str, watcher: Watcher, **kwargs):
+        self.watcher = watcher
         self._repo_root = repo_root
         self._db_path = db_path
         self._title = title
@@ -550,13 +569,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (stdlib method name)
         parsed = urlparse(self.path)
 
+        status = self.watcher.status.copy()
+        if parsed.path == "/status":
+            self._send_json(200, status)
+            return
         if parsed.path == "/":
-            body = _page_html(self._db_path, self._title).encode("utf-8")
+            body = _page_html(self._db_path, self._title, status["generation"] if status["watching"] else None, self._repo_root.name).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if parsed.path == "/preview":
+            path = parse_qs(parsed.query).get("path", [""])[0]
+            try:
+                self._send_json(200, {"text": preview(self._repo_root, self._db_path, path)})
+            except (ValueError, OSError, RuntimeError):
+                self._send_json(404, {"error": "Note unavailable"})
             return
 
         if parsed.path == "/context":
@@ -585,16 +616,30 @@ class Handler(BaseHTTPRequestHandler):
         print(f"{self.address_string()} - {fmt % args}")
 
 
-def serve(repo_root: Path, db_path: Path, host: str = "127.0.0.1", port: int = 8765, title: str = "") -> None:
-    handler = partial(Handler, repo_root=repo_root.resolve(), db_path=db_path, title=title)
+def serve(repo_root: Path, db_path: Path, host: str = "127.0.0.1", port: int = 8765, title: str = "",
+          watch: bool = False, include_all: bool = False) -> None:
+    if host not in ("localhost", "127.0.0.1"):
+        raise ValueError("Only localhost is supported")
+    watcher = Watcher(repo_root, db_path, include_all, watch)
+    handler = partial(Handler, repo_root=repo_root.resolve(), db_path=db_path, title=title, watcher=watcher)
     httpd = ThreadingHTTPServer((host, port), handler)
     print(f"Serving DocGraph on http://{host}:{port}  (repo: {repo_root}, db: {db_path})")
+    worker = None
     try:
+        if watch:
+            watcher.poll(time.monotonic())
+            if not db_path.exists():
+                raise RuntimeError(watcher.status["error"])
+            worker = threading.Thread(target=watcher.run, daemon=True)
+            worker.start()
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        watcher.stop.set()
         httpd.server_close()
+        if worker is not None:
+            worker.join()
 
 
 if __name__ == "__main__":
@@ -605,5 +650,7 @@ if __name__ == "__main__":
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--title", default="")
+    p.add_argument("--watch", action="store_true")
+    p.add_argument("--all-markdown", action="store_true")
     args = p.parse_args()
-    serve(args.repo_root, args.db_path, host=args.host, port=args.port, title=args.title)
+    serve(args.repo_root, args.db_path, host=args.host, port=args.port, title=args.title, watch=args.watch, include_all=args.all_markdown)
